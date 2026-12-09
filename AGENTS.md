@@ -98,33 +98,53 @@ uav-sensor-fusion/
 ├── .agents/skills/            # Otomatik keşfedilen modüler ajan yetenekleri
 │   └── uav-sensor-fusion/
 │       └── SKILL.md
+├── datasets/                  # Gerçek İHA uçuş veri setleri (NTU VIRAL & EuRoC MAV)
+│   ├── README.md
+│   ├── ntu_viral_eee_01.csv
+│   ├── ntu_viral_sbs_01.csv
+│   ├── ntu_viral_spms_01.csv
+│   └── euroc_v1_02_medium.csv
+├── scripts/
+│   └── udp_dataset_sender.py  # Gerçek zamanlı UDP (JSON) sensör akışı gönderici CLI
 ├── src/
-│   ├── dynamics.py            # Hedef dinamikleri ve analitik yörünge üreteci
-│   ├── sensors.py             # Radar & Kamera sensör modelleri (gecikme, jitter, bias)
+│   ├── dynamics.py            # Hedef dinamikleri ve analitik yörünge üreteci (CV, CT, Evasive 6-DOF)
+│   ├── sensors.py             # Radar & Kamera sensör modelleri (gecikme, jitter, bias, CFAR opsiyonlu)
 │   ├── simulator.py           # Asenkron heapq tabanlı sensör olay simülatörü
 │   ├── ekf.py                 # EKF motoru, analitik Jacobiler, Joseph formu, OOSM (Rollback, Retrodiction, Predictor)
 │   ├── metrics.py             # Literatür başarı metrikleri (RMSE, MAE, OSPA, NEES, NIS, IDF1, Track Cont., Exec Time)
+│   ├── dataset_loader.py      # NTU VIRAL / EuRoC MAV / Özel CSV yükleyici ve ENU->NED kalibrasyonu
+│   ├── live_engine.py         # Paket bazlı çevrimiçi (online) EKF motoru, UDP alıcı & OpenSky ADS-B akışı
+│   ├── experiments.py         # Gerçek veri seti benchmark, Monte Carlo (CSV/LaTeX) & gecikme stres testi
 │   ├── main.py                # 5 Modlu OOSM & Literatür Metrikleri Kıyaslama Benchmark'ı (Mod A, B, C, D, E)
+│   ├── sim3d/                 # Three.js tabanlı 3B Taktik Simülasyon HTTP sunucusu ve web görünümü
 │   └── gui/                   # Faz 2.5: Canlı Taktik Radar GUI Konsolu (PyQt6 + PyQtGraph)
 │       ├── app.py             # QMainWindow Komuta Merkezi ana uygulaması
-│       ├── worker.py          # 60 FPS Simülasyon iş parçacığı & veri hazırlayıcı
-│       ├── views/             # 4 Ana Sekme Görünümü
-│       │   ├── live_radar_view.py    # 2x2 MFD: Canlı radar, 3B görünüm, sentetik veri akışı & telemetri
-│       │   ├── benchmark_view.py     # Mod A/B/C grafik ve metrik kıyaslama sekmesi
+│       ├── worker.py          # 60 FPS Çevrimiçi akış / simülasyon iş parçacığı & veri hazırlayıcı
+│       ├── views/             # Ana Sekme Görünümleri
+│       │   ├── live_radar_view.py    # 2x2 MFD: Canlı radar, 3B görünüm, sensör veri akışı & telemetri
+│       │   ├── benchmark_view.py     # Mod A-E benchmark, Monte Carlo & gecikme stres grafiği sekmesi
 │       │   ├── test_runner_view.py   # Dahili GUI test koşturucu ve log sekmesi
 │       │   └── config_view.py        # Sensör gecikmeleri ve filtre ayarları sekmesi
 │       └── widgets/           # Özel UI bileşenleri
 │           ├── radar_display.py       # [MOD-01A] 2B PPI Scope radar ekranı (FOV, Covariance Ellipse)
 │           ├── gl_display.py          # [MOD-01B] 3B OpenGL yörünge ve LOS yaklaşma vektörü
-│           ├── sensor_stream_panel.py # [MOD-01C] Canlı sentetik sensör paket akışı ve GT/Ham/EKF kıyaslama
+│           ├── sensor_stream_panel.py # [MOD-01C] Canlı sensör paket akışı ve GT/Ham/EKF kıyaslama
 │           ├── telemetry_panel.py     # [MOD-01D] Telemetri HUD & OOSM durum konsolu
-│           └── control_bar.py         # Oynatıcı, hız çarpanı, mod seçici ve zaman çubuğu
+│           └── control_bar.py         # Oynatıcı, veri kaynağı seçici, CSV yükle, hız & mod seçici
 ├── tests/
 │   ├── test_ekf.py            # Analitik Jacobian ve OOSM matematiksel doğrulama testleri
-│   └── test_gui.py            # GUI başlatma, frame dispatch ve offscreen testleri
+│   ├── test_datasets.py       # Gerçek veri seti ENU->NED ve şema doğrulama testleri
+│   ├── test_live_engine.py    # Çevrimiçi akış, UDP loopback ve WGS-84->NED testleri
+│   ├── test_experiments.py    # Gerçek veri benchmark, Monte Carlo ve gecikme stres testleri
+│   └── test_gui.py            # GUI başlatma, canlı akış dispatch ve offscreen testleri
 └── results/
     ├── ekf_oosm_comparison.png       # 4 Panelli benchmark kıyaslama grafiği
-    └── ekf_fusion_results.png        # Yüksek çözünürlüklü füzyon grafiği
+    ├── ekf_fusion_results.png        # Yüksek çözünürlüklü füzyon grafiği
+    ├── real_dataset_benchmark.png    # Gerçek veri seti 5-mod çevrimiçi benchmark grafiği
+    ├── monte_carlo_summary.csv       # Monte Carlo ortalama ± std CSV özeti
+    ├── monte_carlo_table.tex         # LaTeX booktabs sonuç tablosu
+    ├── latency_stress_sweep.png      # 20-250 ms gecikme stres testi grafiği
+    └── latency_stress_sweep.csv      # 20-250 ms gecikme stres testi CSV çıktısı
 ```
 
 ---

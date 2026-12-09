@@ -353,8 +353,8 @@ class TacticalRadarApp(QMainWindow):
         self.view_live_radar = LiveRadarView(self.worker, self)
         self.stacked_widget.addWidget(self.view_live_radar)
 
-        # Page 1: Phase 2 Analytical Benchmark View
-        self.view_benchmark = BenchmarkView(self)
+        # Page 1: Phase 2 Analytical Benchmark & Academic Experiments View
+        self.view_benchmark = BenchmarkView(self, sim_worker=self.worker)
         self.stacked_widget.addWidget(self.view_benchmark)
 
         # Page 2: System Diagnostics & Test Runner View
@@ -375,6 +375,7 @@ class TacticalRadarApp(QMainWindow):
         # Worker hooks
         self.worker.mode_changed.connect(self._on_worker_mode_changed)
         self.worker.frame_ready.connect(self._on_worker_frame_ready)
+        self.worker.data_source_changed.connect(self._on_data_source_changed)
 
         # Status Bar
         self.status_bar = QStatusBar(self)
@@ -388,6 +389,7 @@ class TacticalRadarApp(QMainWindow):
             }
         """)
         self.setStatusBar(self.status_bar)
+        self.worker.source_status_changed.connect(self.status_bar.showMessage)
         self.status_bar.showMessage("SİSTEM DURUMU: [AKTİF] // 4 Operasyonel Modül ve Canlı Sentetik Veri Akışı Hazır. [Mod C - OOSM Rollback/Replay]")
 
     def _create_top_badge(self, layout: QHBoxLayout, text: str, color: str) -> QLabel:
@@ -439,6 +441,17 @@ class TacticalRadarApp(QMainWindow):
         if open_browser and os.environ.get("QT_QPA_PLATFORM") != "offscreen":
             webbrowser.open(url)
         return url
+
+    def _on_data_source_changed(self, source_type: str, label: str) -> None:
+        self.lbl_top_sensors.setText(f"KAYNAK: {label}")
+
+    def closeEvent(self, event) -> None:
+        self.worker.stop_live_sources()
+        try:
+            self.sim3d_server.stop()
+        except Exception:
+            pass
+        super().closeEvent(event)
 
     def _on_worker_mode_changed(self, mode: str) -> None:
         mode_text_map = {

@@ -84,24 +84,96 @@ class TestTacticalRadarGUI(unittest.TestCase):
 
         sim_url = window.launch_3d_simulator(open_browser=False)
         self.assertTrue(sim_url.startswith("http://127.0.0.1:"))
+        no_proxy_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-        with urllib.request.urlopen(sim_url) as resp_html:
+        with no_proxy_opener.open(sim_url) as resp_html:
             html_body = resp_html.read().decode("utf-8")
             self.assertEqual(resp_html.status, 200)
             self.assertIn("THREE.JS", html_body)
 
-        with urllib.request.urlopen(f"{sim_url}api/simulation?scenario=CT&uav_dynamic=1") as resp_json:
+        with no_proxy_opener.open(f"{sim_url}api/simulation?scenario=CT&uav_dynamic=1") as resp_json:
             payload = json.loads(resp_json.read().decode("utf-8"))
             self.assertEqual(payload["scenario"], "CT")
             self.assertIn("MODE_A", payload["metrics"])
             self.assertIn("MODE_E", payload["metrics"])
             self.assertGreater(len(payload["timeline"]), 20)
 
-        with urllib.request.urlopen(f"{sim_url}api/export_csv?scenario=EVASIVE&mode=MODE_C") as resp_csv:
+        with no_proxy_opener.open(f"{sim_url}api/export_csv?scenario=EVASIVE&mode=MODE_C") as resp_csv:
             csv_text = resp_csv.read().decode("utf-8")
             self.assertIn("pos_error_3d_m,vel_error_3d_ms,ospa_m,nees,nis", csv_text)
 
         window.sim3d_server.stop()
+        window.close()
+
+    def test_gui_real_dataset_online_streaming(self):
+        """Verify switching to real NTU VIRAL dataset uses true online processing without precomputation."""
+        window = TacticalRadarApp(sim_duration=10.0, seed=42)
+        window.show()
+        self.app.processEvents()
+
+        ntu_path = os.path.join(REPO_ROOT, "datasets", "ntu_viral_eee_01.csv")
+        window.worker.set_data_source("REAL_DATASET", dataset_path=ntu_path)
+        self.app.processEvents()
+
+        # Must not precompute packets on source switch
+        self.assertIsNotNone(window.worker._online_engine)
+        self.assertEqual(window.worker._online_engine.total_processed("MODE_C"), 0)
+
+        # Advance 35 real-time ticks (~0.56s) and verify online incremental updates
+        window.worker.play()
+        for _ in range(35):
+            window.worker._on_timer_tick()
+            self.app.processEvents()
+
+        processed = window.worker._online_engine.total_processed("MODE_C")
+        self.assertGreater(processed, 10)
+        summary = window.worker.get_live_comparison_summary()
+        self.assertIn("mode_c", summary)
+        self.assertGreater(summary["mode_c"]["ss_pos_rmse"], 0.0)
+        window.close()
+
+    def test_gui_live_udp_source(self):
+        """Verify LIVE_UDP source drains loopback JSON sensor packets and updates GUI live."""
+        import json
+        import socket
+        import time
+
+        window = TacticalRadarApp(sim_duration=10.0, seed=42)
+        window.show()
+        self.app.processEvents()
+
+        window.worker.set_data_source("LIVE_UDP", udp_port=0)
+        port = window.worker.udp_port
+        self.assertGreater(port, 0)
+
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            pkts = [
+                {"t_capture": 0.10, "t_receive": 0.11, "sensor_type": "RADAR", "z": [330.0], "uav_pos": [0.0, 0.0, -10.0], "gt_pos": [250.0, -180.0, -120.0]},
+                {"t_capture": 0.08, "t_receive": 0.12, "sensor_type": "CAMERA", "z": [-0.62, -0.33], "uav_pos": [0.0, 0.0, -10.0], "gt_pos": [250.5, -179.8, -120.0]},
+            ]
+            for p in pkts:
+                sock.sendto(json.dumps(p).encode("utf-8"), ("127.0.0.1", port))
+            time.sleep(0.08)
+
+            window.worker.play()
+            for _ in range(5):
+                window.worker._on_timer_tick()
+                self.app.processEvents()
+
+            self.assertEqual(window.worker._online_engine.total_processed("MODE_C"), 2)
+            self.assertGreater(window.worker._online_engine._modes["MODE_C"].ekf.oosm_count, 0)
+            self.assertGreater(window.view_live_radar.sensor_stream_panel.table.rowCount(), 0)
+        finally:
+            sock.close()
+            window.close()
+
+    def test_gui_benchmark_view_dataset_and_sweep(self):
+        """Verify BenchmarkView exposes real datasets, Monte Carlo, and Latency Sweep controls."""
+        window = TacticalRadarApp(sim_duration=4.0, seed=42)
+        self.assertGreaterEqual(window.view_benchmark.combo_dataset.count(), 7)
+        self.assertEqual(window.view_benchmark.combo_exp_type.count(), 3)
+        self.assertIsNotNone(window.view_benchmark.btn_import_live)
         window.close()
 
 

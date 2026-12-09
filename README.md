@@ -19,35 +19,56 @@ uav-sensor-fusion/
 ├── .agents/skills/            # Antigravity ve modern ajanlar için otomatik yetenek paketi
 │   └── uav-sensor-fusion/
 │       └── SKILL.md
+├── datasets/                 # Gerçek İHA uçuş veri setleri (NTU VIRAL & EuRoC MAV + dökümantasyon)
+│   ├── README.md
+│   ├── ntu_viral_eee_01.csv
+│   ├── ntu_viral_sbs_01.csv
+│   ├── ntu_viral_spms_01.csv
+│   └── euroc_v1_02_medium.csv
+├── scripts/
+│   └── udp_dataset_sender.py # Gerçek zamanlı UDP (JSON) sensör paketi gönderici CLI aracı
 ├── src/
 │   ├── __init__.py            # Paket dışa aktarımları
-│   ├── dynamics.py           # 3B Sabit Hızlı (CV) Kinematik Model ve Yer Gerçeği Üreteci
-│   ├── sensors.py            # Radar (10 Hz) ve Kamera/EO (30 Hz) Sensör Modelleri (Gecikme & Bias)
+│   ├── dynamics.py           # 3B Kinematik & 6-DOF RK4 Manevra Modeli ve Yer Gerçeği Üreteci
+│   ├── sensors.py            # Radar (10 Hz, CFAR opsiyonlu) ve Kamera/EO (30 Hz) Sensör Modelleri
 │   ├── simulator.py          # heapq Tabanlı Asenkron Öncelik Olay Kuyruğu (t_receive sıralı)
 │   ├── ekf.py                # Asenkron EKF Motoru (Mod C Rollback, Mod D Retrodiction, Mod E Predictor & Joseph Formu)
 │   ├── metrics.py            # Literatür Başarı Metrikleri (RMSE, MAE, OSPA, NEES, NIS, IDF1, Track Continuity, Exec Time)
+│   ├── dataset_loader.py     # NTU VIRAL / EuRoC MAV / Özel CSV yükleyici ve ENU->NED kalibrasyonu
+│   ├── live_engine.py        # Çevrimiçi (Online) paket bazlı EKF motoru, UDP alıcı & OpenSky ADS-B akışı
+│   ├── experiments.py        # Gerçek veri seti 5-mod benchmark, Monte Carlo (CSV/LaTeX) & Gecikme Stres Testi
 │   ├── main.py               # 5 Modlu OOSM & Literatür Metrikleri Benchmark'ı (Mod A, B, C, D, E)
+│   ├── sim3d/                # Three.js tabanlı 3B Taktik Simülasyon HTTP Köprüsü ve Arayüzü
 │   └── gui/                  # Faz 2.5: Canlı Taktik Komuta ve Çok Sensörlü Füzyon Konsolu
 │       ├── __init__.py
-│       ├── app.py            # Ana QMainWindow Taktik Kokpit ve 4 Sekmeli Komuta Merkezi
-│       ├── worker.py         # 60 FPS Canlı Oynatıcı, Hız Çarpanları ve Anlık Mod Değiştirici
-│       ├── views/            # 4 Ana Taktik Sekme Görünümü
-│       │   ├── live_radar_view.py   # Sekme 1: Canlı Radar, 3B Uzay Görünümü ve Telemetri
-│       │   ├── benchmark_view.py    # Sekme 2: Mod A/B/C Karşılaştırmalı Metrik ve Grafik Paneli
+│       ├── app.py            # Ana QMainWindow Taktik Kokpit ve Çoklu Sekme Komuta Merkezi
+│       ├── worker.py         # 60 FPS Çevrimiçi Akış / Simülasyon İşçisi ve Anlık Mod Değiştirici
+│       ├── views/            # Ana Taktik Sekme Görünümleri
+│       │   ├── live_radar_view.py   # Sekme 1: Canlı Radar, 3B Uzay Görünümü, Veri Akışı ve Telemetri
+│       │   ├── benchmark_view.py    # Sekme 2: Mod A-E Karşılaştırma, Monte Carlo & Gecikme Stres Grafikleri
 │       │   ├── test_runner_view.py  # Sekme 3: Dahili Birim/GUI Test Koşturucu ve Canlı Log Konsolu
 │       │   └── config_view.py       # Sekme 4: Sensör Gecikmeleri ve Filtre Ayarları Konfigüratörü
 │       └── widgets/          # Özel Taktik Arayüz Bileşenleri
-│           ├── radar_display.py     # 2B PPI Scope Radar (Range Rings, Dinamik FOV, 2σ Elipsi)
+│           ├── radar_display.py       # 2B PPI Scope Radar (Range Rings, Dinamik FOV, 2σ Elipsi)
 │           ├── gl_display.py        # 3B OpenGL Koordinat Eksenleri, İrtifa İzdüşümü ve LOS Vektörü
-│           ├── telemetry_panel.py   # HUD Dijital Sayaçlar (Hız, İrtifa, Hata) ve Flaş OOSM Rozeti
-│           └── control_bar.py       # Oynat/Durdur, Hız (0.5x-Azami), Mod Seçici ve Zaman Çubuğu
+│           ├── sensor_stream_panel.py # Canlı Sensör Paketi Akışı ve GT/Ham/EKF Karşılaştırması
+│           ├── telemetry_panel.py     # HUD Dijital Sayaçlar (Hız, İrtifa, Hata) ve Flaş OOSM Rozeti
+│           └── control_bar.py         # Oynat/Durdur, Veri Kaynağı Seçici, CSV Yükle, Hız & Mod Seçici
 ├── tests/
 │   ├── __init__.py
 │   ├── test_ekf.py           # Analitik Jacobian (Sonlu Farklar), OOSM Rollback ve Filtre Testleri
-│   └── test_gui.py           # GUI Başlatma, Frame Dispatch ve Offscreen Arayüz Testleri
+│   ├── test_datasets.py      # Gerçek Veri Seti ENU->NED Dönüşümü ve CSV Şema Testleri
+│   ├── test_live_engine.py   # Çevrimiçi (Online) Akış, UDP Loopback ve WGS-84->NED Testleri
+│   ├── test_experiments.py   # Gerçek Veri Benchmark, Monte Carlo ve Gecikme Stres Testleri
+│   └── test_gui.py           # GUI Başlatma, Canlı Veri Akışı, Benchmark ve Offscreen Arayüz Testleri
 └── results/
-    ├── ekf_oosm_comparison.png  # 4 Panelli A/B/C Kıyaslama ve OOSM Dağılım Grafiği
-    └── ekf_fusion_results.png   # Yüksek Çözünürlüklü 300 DPI Füzyon Yörünge Grafiği
+    ├── ekf_oosm_comparison.png    # 4 Panelli A-E Kıyaslama ve OOSM Dağılım Grafiği
+    ├── ekf_fusion_results.png     # Yüksek Çözünürlüklü 300 DPI Füzyon Yörünge Grafiği
+    ├── real_dataset_benchmark.png # Gerçek İHA Veri Seti 5-Mod Çevrimiçi Benchmark Grafiği
+    ├── monte_carlo_summary.csv    # N=20 Monte Carlo Ortalama ± Std Özeti
+    ├── monte_carlo_table.tex      # Yayın Kalitesinde LaTeX Booktabs Tablosu
+    ├── latency_stress_sweep.png   # 20-250 ms Gecikme Stres Testi (RMSE, OSPA, NEES, CPU) Grafiği
+    └── latency_stress_sweep.csv   # 20-250 ms Gecikme Stres Testi Sayısal Sonuçları
 ```
 
 ---
@@ -176,6 +197,34 @@ Aşağıdaki metrikler 20 saniyelik hedef uçuş senaryosunda $10\text{ Hz}$ Rad
 | **Döngü Süresi (us/pkt)** | 47.6 us | 50.3 us | 53.1 us | **47.8 us** | **48.2 us** |
 | **Mod B (Naive)'ye Göre İyileşme** | - | Referans | **%22.6** | **%22.6** | **%21.7** |
 
+### 4.1. Gerçek İHA Veri Setleri (NTU VIRAL & EuRoC MAV), Monte Carlo (N=20) ve Gecikme Stres Testi Sonuçları
+
+Tüm gerçek veri testleri `OnlineMultiModeFusionEngine` üzerinden paket bazlı çevrimiçi (*strictly online, `t_receive` sırasıyla*) koşturulmuştur:
+
+- **Tekil Çevrimiçi Benchmark:**
+  - **NTU VIRAL `spms_01` (DJI M600 Pro, Geniş Alan):** Mod B = `0.184 m` -> Mod C = `0.134 m` (**+%27.4 iyileşme**), Mod D = `0.133 m`, Mod E = `0.134 m`
+  - **EuRoC MAV `V1_02_medium` (AscTec Firefly, Vicon):** Mod B = `0.125 m` -> Mod C = `0.117 m` (**+%6.7 iyileşme**), Mod D = `0.117 m`, Mod E = `0.117 m`
+
+#### NTU VIRAL `spms_01` — Monte Carlo (N=20, Kararlı Hal / Steady-State, Mean ± Std)
+
+| Mod | Pos RMSE (m) | Vel RMSE (m/s) | OSPA (m) | NEES | IDF1 | CPU (`us/pkt`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Mod A (İdeal)** | `0.143 ± 0.004` | `0.466 ± 0.013` | `0.130 ± 0.004` | `3.88 ± 0.21` | `1.000 ± 0.001` | `168.5 ± 19.5` |
+| **Mod B (Naive)** | `0.184 ± 0.008` | `0.471 ± 0.017` | `0.404 ± 0.139` | `8.50 ± 0.60` | `0.962 ± 0.011` | `165.7 ± 21.8` |
+| **Mod C (Rollback)** | `0.139 ± 0.008` | `0.457 ± 0.017` | `0.127 ± 0.007` | `3.70 ± 0.32` | `1.000 ± 0.001` | `227.4 ± 22.5` |
+| **Mod D (Retrodiction)** | `0.139 ± 0.008` | `0.456 ± 0.017` | `0.127 ± 0.007` | `3.65 ± 0.31` | `1.000 ± 0.001` | `162.3 ± 18.0` |
+| **Mod E (Predictor)** | `0.139 ± 0.008` | `0.458 ± 0.016` | `0.126 ± 0.007` | `3.78 ± 0.32` | `0.999 ± 0.001` | `159.0 ± 17.2` |
+
+#### Gecikme Stres Testi (`NTU VIRAL spms_01`, `20 ms -> 250 ms` — `results/latency_stress_sweep.csv`)
+
+| Gecikme | Mod B RMSE / OSPA / IDF1 | Mod C (Rollback) RMSE / OSPA / CPU | Mod D (Retrodiction) RMSE / OSPA / CPU | Mod E (Predictor) RMSE / OSPA / CPU |
+| :---: | :---: | :---: | :---: | :---: |
+| **20 ms** | `0.1529 m` / `0.1786 m` / `0.9941` | `0.1389 m` / `0.1256 m` / `227.57 us` | `0.1389 m` / `0.1256 m` / `209.94 us` | `0.1389 m` / `0.1256 m` / `206.61 us` |
+| **100 ms** | `0.3150 m` / `6.4816 m` / `0.3330` | `0.1473 m` / `0.1333 m` / `391.38 us` | `0.1471 m` / `0.1332 m` / `206.56 us` | `0.1502 m` / `0.1731 m` / `197.65 us` |
+| **250 ms** | `0.7178 m` / `10.4840 m` / `0.0196` | **`0.1848 m`** / `0.1673 m` / `445.00 us` | `0.1946 m` / `0.1764 m` / `171.89 us` | `0.2475 m` / `0.6750 m` / **`155.03 us`** |
+
+*(OOSM'siz Mod B, 250 ms gecikmede `NEES = 182.892` ve `IDF1 = 0.0196` ile izi kaybederken; Mod C ve Mod D `IDF1 = 1.0000` ile hedefi kilitlemeye devam etmektedir.)*
+
 ---
 
 ## 5. Kurulum ve Çalıştırma Talimatları
@@ -198,17 +247,25 @@ pip install -r requirements.txt
   *(İsteğe bağlı terminal parametreleri: `.\start.ps1 -Mode gui`, `.\start.ps1 -Mode bench`, `.\start.ps1 -Mode test`)*
 
 ### Doğrudan Python ile Çalıştırma:
-- **Canlı Taktik Komuta ve Radar Konsolunu Başlatma:**
+- **Canlı Taktik Komuta ve Radar Konsolunu Başlatma (Gerçek Veri, Canlı UDP, OpenSky & 6-DOF Sim):**
   ```bash
-  python -m src.gui.app
+  py -m src.gui.app
   ```
-- **Aşama 2 Kıyaslama Benchmark'ını ve Grafikleri Üretme:**
+- **Gerçek İHA Veri Seti Benchmark, Monte Carlo (N=20) ve Gecikme Stres Testini Üretme:**
   ```bash
-  python src/main.py
+  py src/experiments.py --dataset ntu_viral_spms_01 --mode all --mc-runs 20
   ```
-- **Tüm Birim ve GUI Testlerini Koşturma:**
+- **Gerçek Zamanlı UDP Sensör Paketi Gönderici (GUI "CANLI UDP :5005" Modu İçin):**
   ```bash
-  python -m unittest discover tests
+  py scripts/udp_dataset_sender.py --dataset datasets/ntu_viral_eee_01.csv --port 5005 --speed 1.0 --duration 20.0
+  ```
+- **Sentetik 5-Modlu Kıyaslama Benchmark'ını ve Grafikleri Üretme:**
+  ```bash
+  py src/main.py
+  ```
+- **Tüm Birim ve GUI Testlerini Koşturma (27 Test):**
+  ```bash
+  py -m unittest discover tests -v
   ```
 
 ---

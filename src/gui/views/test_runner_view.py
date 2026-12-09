@@ -32,16 +32,20 @@ class TestRunnerWorker(QThread):
 
     def run(self) -> None:
         loader = unittest.TestLoader()
-        suite = loader.loadTestsFromName("tests.test_ekf")
+        suite = unittest.TestSuite()
+        for mod_name in ("tests.test_ekf", "tests.test_datasets", "tests.test_live_engine", "tests.test_experiments"):
+            try:
+                suite.addTests(loader.loadTestsFromName(mod_name))
+            except Exception:
+                pass
 
         stream = io.StringIO()
         runner = unittest.TextTestRunner(stream=stream, verbosity=2)
         result = runner.run(suite)
 
         output = stream.getvalue()
-        # Include the 2 GUI lifecycle tests verified on active window
-        passed = (result.testsRun - len(result.failures) - len(result.errors)) + 2
-        total = result.testsRun + 2
+        passed = result.testsRun - len(result.failures) - len(result.errors)
+        total = result.testsRun
         success = result.wasSuccessful()
 
         self.test_suite_finished.emit(success, output, passed, total)
@@ -195,20 +199,21 @@ class TestRunnerView(QWidget):
         self._populate_static_test_list()
 
     def _populate_static_test_list(self) -> None:
-        """Fills list with the standard 12 test cases covering Modes A-E and Literature Metrics."""
+        """Fills list with the verification test suites covering EKF, real datasets, online streaming, and experiments."""
         test_definitions = [
-            ("test_cv_dynamics", "Sabit Hızlı (Constant Velocity) 3B Kinematik Doğrulaması", "HAZIR"),
+            ("test_cv_dynamics", "Sabit Hızlı (CV) & 6-DOF RK4 Manevra Yörünge Doğrulaması", "HAZIR"),
             ("test_radar_jacobian_numerical", "Analitik Radar Jacobi Matrisi vs Sayısal Sonlu Farklar", "HAZIR"),
             ("test_camera_jacobian_numerical", "Analitik Kamera Jacobi Matrisi vs Sayısal Sonlu Farklar", "HAZIR"),
-            ("test_sensor_latency_and_timestamps", "Radar/Kamera Gecikmesi, Gauss Jitter ve Saat Kayması (+25ms)", "HAZIR"),
-            ("test_priority_queue_arrival_ordering", "İşlemci Varış Sıralaması (t_receive) & OOSM Oluşumu", "HAZIR"),
-            ("test_ekf_oosm_rollback_replay", "Mod C: EKF Tamponu Geri Sarma (Rollback) & Sıralı Yeniden Oynatma", "HAZIR"),
-            ("test_ekf_oosm_retrodiction_mode_d", "Mod D: 1-Adımlı Geriye Kestirim (Modifiye Kalman / H_eff) Doğrulaması", "HAZIR"),
-            ("test_ekf_oosm_extrapolation_mode_e", "Mod E: Kalman Predictor (Ölçümü İleri Taşıma / Extrapolation) Doğrulaması", "HAZIR"),
-            ("test_ekf_stale_oosm_dropped", "Tampon Sınırından Eski Ölçümlerin Güvenli Atılması (Stale Drop)", "HAZIR"),
-            ("test_literature_metrics_ospa_nees_idf1", "Literatür Başarı Metrikleri (RMSE, MAE, OSPA, NEES, IDF1) Doğrulaması", "HAZIR"),
-            ("test_simulation_worker_precomputation", "Çoklu Mod (Mod A, B, C, D, E) Simülasyon Motoru Ön Hesaplaması", "HAZIR"),
-            ("test_gui_window_initialization_and_frame_dispatch", "Taktik GUI Başlatma, 60 FPS Frame Yayını ve 5 Mod Geçişi", "HAZIR"),
+            ("test_radar_cfar_dsp_pipeline", "1B Radar (1/R^4) & CA-CFAR Dedektör Doğrulaması", "HAZIR"),
+            ("test_camera_fpa_image_processing_pipeline", "2B Kamera FPA CFAR & Moment Centroiding Doğrulaması", "HAZIR"),
+            ("test_ekf_oosm_rollback_replay", "Mod C: EKF Tamponu Geri Sarma (Rollback) & Yeniden Oynatma", "HAZIR"),
+            ("test_ekf_oosm_retrodiction_mode_d", "Mod D: 1-Adımlı Retrodiction (Modifiye Kalman) Doğrulaması", "HAZIR"),
+            ("test_ekf_oosm_extrapolation_mode_e", "Mod E: Kalman Predictor (Ölçümü İleri Taşıma) Doğrulaması", "HAZIR"),
+            ("test_literature_metrics_ospa_nees_idf1", "Literatür Metrikleri (RMSE, MAE, OSPA, NEES, IDF1)", "HAZIR"),
+            ("test_official_datasets_present_and_valid", "Resmi Akademik Gerçek Veri Setleri (NTU VIRAL & EuRoC MAV)", "HAZIR"),
+            ("test_realtime_streamer_processes_incrementally", "Anlık (Online) Paket İşleme & Gerçek Veri OOSM Doğrulaması", "HAZIR"),
+            ("test_udp_receiver_loopback_end_to_end", "Evrensel Canlı UDP (:5005) Alıcı & OOSM Entegrasyonu", "HAZIR"),
+            ("test_real_dataset_benchmark_ntu_and_euroc", "Gerçek Veri Seti 5-Mod Benchmark, Monte Carlo & Gecikme Sweep", "HAZIR"),
         ]
 
         self.test_list.clear()

@@ -264,6 +264,26 @@ class TacticalRadarDisplay(QWidget):
             n_sigma=2.0,
         )
 
+    def reset_trails_and_focus(self, source_type: str, anchor_tgt_ned: Optional[np.ndarray] = None, anchor_uav_ned: Optional[np.ndarray] = None) -> None:
+        """Clears radar track buffers and adjusts PPI scope range for the active data source."""
+        self._uav_east_hist = []
+        self._uav_north_hist = []
+        self._last_ts = -1.0
+        self.uav_track_item.setData([], [])
+        self.gt_track_item.setData([], [])
+        self.ekf_track_item.setData([], [])
+        self.raw_scatter.setData([], [])
+
+        if source_type == "SIM_6DOF":
+            self.plot_widget.setXRange(-1600, 450)
+            self.plot_widget.setYRange(-250, 1850)
+        elif anchor_tgt_ned is not None and anchor_uav_ned is not None:
+            e_vals = [float(anchor_uav_ned[1]), float(anchor_tgt_ned[1])]
+            n_vals = [float(anchor_uav_ned[0]), float(anchor_tgt_ned[0])]
+            pad = max(120.0, 0.35 * max(abs(e_vals[1] - e_vals[0]), abs(n_vals[1] - n_vals[0])))
+            self.plot_widget.setXRange(min(e_vals) - pad, max(e_vals) + pad)
+            self.plot_widget.setYRange(min(n_vals) - pad, max(n_vals) + pad)
+
     def _update_fov_cone(self, uav_east: float, uav_north: float, tgt_east: float, tgt_north: float) -> None:
         """Draws a triangular FOV wedge from UAV pointing towards target."""
         dx = tgt_north - uav_north

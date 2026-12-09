@@ -11,6 +11,7 @@ from PyQt6.QtWidgets import (
     QWidget,
     QVBoxLayout,
     QSplitter,
+    QFileDialog,
 )
 
 from src.gui.worker import SimulationWorker, SimulationFrame
@@ -90,6 +91,7 @@ class LiveRadarView(QWidget):
         # Connect Worker Signals
         self.worker.frame_ready.connect(self._on_frame_ready)
         self.worker.playback_state_changed.connect(self.control_bar.set_playing_state)
+        self.worker.data_source_changed.connect(self._on_data_source_changed)
 
         # Connect Controls to Worker
         self.control_bar.play_requested.connect(self.worker.play)
@@ -99,6 +101,27 @@ class LiveRadarView(QWidget):
         self.control_bar.speed_changed.connect(self.worker.set_speed)
         self.control_bar.mode_selected.connect(self.worker.set_mode)
         self.control_bar.scenario_selected.connect(lambda s: self.worker.set_scenario(s, uav_dynamic=True))
+        self.control_bar.data_source_selected.connect(self._on_source_selected)
+        self.control_bar.csv_load_requested.connect(self._on_csv_load_requested)
+
+    def _on_source_selected(self, source_type: str, dataset_path: str) -> None:
+        self.worker.set_data_source(source_type, dataset_path=dataset_path or None)
+
+    def _on_csv_load_requested(self) -> None:
+        fpath, _ = QFileDialog.getOpenFileName(
+            self,
+            "Gerçek Uçuş veya Sensör CSV Dosyası Seçin",
+            "datasets",
+            "CSV Files (*.csv);;All Files (*)",
+        )
+        if fpath:
+            self.worker.set_data_source("REAL_DATASET", dataset_path=fpath)
+
+    def _on_data_source_changed(self, source_type: str, label: str) -> None:
+        self.control_bar.set_duration(self.worker.sim_duration)
+        self.control_bar.set_source_status(source_type, label)
+        tgt_p, uav_p = self.worker._online_preview_anchor or (None, None)
+        self.radar_display.reset_trails_and_focus(source_type, tgt_p, uav_p)
 
     def _on_frame_ready(
         self,
