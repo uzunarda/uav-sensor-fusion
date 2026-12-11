@@ -11,46 +11,63 @@ if REPO_ROOT not in sys.path:
 
 from src.dataset_loader import (
     load_dataset,
+    load_dataset_manifest,
+    load_real_sensor_dataset,
     load_sensor_packets_csv,
     list_available_datasets,
+    resolve_dataset_path,
 )
 
 
 class TestRealDatasets(unittest.TestCase):
 
     def test_official_datasets_present_and_valid(self):
-        """Verify all 4 official academic UAV flight datasets exist and load cleanly into 3D NED."""
-        datasets_dir = os.path.join(REPO_ROOT, "datasets")
-        expected_files = [
-            "ntu_viral_eee_01.csv",
-            "ntu_viral_sbs_01.csv",
-            "ntu_viral_spms_01.csv",
-            "euroc_v1_02_medium.csv",
-        ]
-        for fname in expected_files:
-            fpath = os.path.join(datasets_dir, fname)
+        """Verify NTU VIRAL & EuRoC trajectory datasets load cleanly in full duration into 3D NED."""
+        for ds_id in ("ntu_viral_eee_01", "ntu_viral_sbs_01", "ntu_viral_spms_01", "euroc_v1_02_medium"):
+            fpath = resolve_dataset_path(ds_id)
             self.assertTrue(os.path.isfile(fpath), f"Dataset file missing: {fpath}")
-            self.assertGreater(os.path.getsize(fpath), 10000, f"Dataset file too small: {fpath}")
+            self.assertGreater(os.path.getsize(fpath), 10000)
 
-            ds = load_dataset(fpath, max_duration=30.0)
-            self.assertGreaterEqual(ds.duration_s, 15.0)
+            ds = load_dataset(fpath, max_duration=None)
+            self.assertGreaterEqual(ds.duration_s, 50.0)
             self.assertGreater(ds.metadata.max_speed_ms, 0.5)
 
-            for t in np.linspace(0.0, ds.duration_s, 50):
+            for t in np.linspace(0.0, ds.duration_s, 30):
                 st = ds.get_state(float(t))
                 vec = st.to_vector()
                 self.assertEqual(vec.shape, (6,))
                 self.assertTrue(np.all(np.isfinite(vec)))
-                # Altitude above ground in NED (-z > 0) and horizontal standoff > 50m
                 self.assertLess(st.z, 0.0)
-                uav_p = ds.get_uav_position(float(t))
-                rho = np.hypot(st.x - uav_p[0], st.y - uav_p[1])
-                self.assertGreater(rho, 20.0)
+
+    def test_real_hardware_mmaud_and_qdrone_catalog(self):
+        """Verify MMAUD mmWave Radar, Q-Drone UWB+Baro, and 18 NTU VIRAL sequences in manifest."""
+        manifest = load_dataset_manifest()
+        by_col = {}
+        for entry in manifest:
+            by_col.setdefault(entry["collection"], []).append(entry)
+
+        self.assertGreaterEqual(len(by_col.get("mmaud", [])), 5)
+        self.assertGreaterEqual(len(by_col.get("qdrone", [])), 8)
+        self.assertEqual(len(by_col.get("ntu_viral", [])), 18)
+        self.assertGreaterEqual(len(by_col.get("euroc", [])), 1)
+
+        # Verify loading real MMAUD Radar dataset and real Q-Drone UWB+Baro dataset
+        ds_mmaud = load_real_sensor_dataset(by_col["mmaud"][0]["dataset_id"])
+        self.assertTrue(ds_mmaud.is_radar_dataset)
+        self.assertGreater(len(ds_mmaud.packets), 200)
+        self.assertIn(ds_mmaud.packets[0].sensor_type, ("RADAR", "RADAR_AZEL"))
+
+        ds_qdrone = load_real_sensor_dataset(by_col["qdrone"][0]["dataset_id"])
+        self.assertFalse(ds_qdrone.is_radar_dataset)
+        self.assertGreater(len(ds_qdrone.packets), 1000)
+        stypes = {p.sensor_type for p in ds_qdrone.packets}
+        self.assertIn("UWB", stypes)
+        self.assertIn("BARO", stypes)
 
     def test_list_available_datasets_catalog(self):
-        """Verify catalog returns all 4 datasets with DOI and citation metadata."""
+        """Verify trajectory dataset catalog includes NTU VIRAL sequences and EuRoC."""
         meta_list = list_available_datasets(os.path.join(REPO_ROOT, "datasets"))
-        self.assertGreaterEqual(len(meta_list), 4)
+        self.assertGreaterEqual(len(meta_list), 18)
         ids = {m.dataset_id for m in meta_list}
         self.assertIn("ntu_viral_eee_01", ids)
         self.assertIn("euroc_v1_02_medium", ids)

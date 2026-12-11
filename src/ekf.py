@@ -67,6 +67,7 @@ class ExtendedKalmanFilter:
         max_buffer_size: int = 150,
         max_buffer_dt: float = 1.0,
         oosm_strategy: str = "ROLLBACK",
+        mahalanobis_gate: Optional[float] = None,
     ) -> None:
         """
         Args:
@@ -78,6 +79,7 @@ class ExtendedKalmanFilter:
             max_buffer_size: Maximum number of historical snapshots preserved in memory.
             max_buffer_dt: Maximum age in seconds before an OOSM is dropped as stale.
             oosm_strategy: OOSM compensation method ('ROLLBACK', 'RETRODICTION', or 'EXTRAPOLATION').
+            mahalanobis_gate: Optional NIS rejection threshold for hardware outlier / multipath gating.
         """
         self.x = np.asarray(initial_state, dtype=np.float64).reshape((6, 1))
         self.P = np.asarray(initial_covariance, dtype=np.float64)
@@ -94,10 +96,12 @@ class ExtendedKalmanFilter:
         self.max_buffer_size = int(max_buffer_size)
         self.max_buffer_dt = float(max_buffer_dt)
         self.oosm_strategy = str(oosm_strategy).upper()
+        self.mahalanobis_gate: Optional[float] = float(mahalanobis_gate) if mahalanobis_gate is not None else None
 
         # Diagnostics & counters
         self.oosm_count: int = 0
         self.dropped_oosm_count: int = 0
+        self.dropped_gated_count: int = 0
         self.in_order_count: int = 0
         self.last_nis: float = 1.0
         self._max_capture_time: float = float(initial_timestamp)
@@ -264,6 +268,33 @@ class ExtendedKalmanFilter:
 
         return H
 
+    def h_baro(self, state: np.ndarray) -> np.ndarray:
+        """Linear altitude/barometer measurement function in NED: h_baro(x) = [-z]."""
+        return np.array([[-float(state[4, 0])]], dtype=np.float64)
+
+    def jacobian_baro(self, state: np.ndarray) -> np.ndarray:
+        """Analytical 1x6 Jacobian matrix for barometer altitude: H_baro = [0, 0, 0, 0, -1, 0]."""
+        return np.array([[0.0, 0.0, 0.0, 0.0, -1.0, 0.0]], dtype=np.float64)
+
+    def _eval_measurement_model(
+        self,
+        sensor_type: str,
+        state: np.ndarray,
+        uav_pos: Optional[np.ndarray],
+    ) -> Tuple[np.ndarray, np.ndarray, bool]:
+        """
+        Evaluates predicted measurement h(x), analytical Jacobian H, and azimuth-wrapping flag
+        uniformly across Range (RADAR, UWB), Bearing (CAMERA, RADAR_AZEL), and Altitude (BARO).
+        """
+        stype = str(sensor_type).upper().strip()
+        if stype in ("RADAR", "UWB", "UWB_RANGE"):
+            return self.h_radar(state, uav_pos), self.jacobian_radar(state, uav_pos), False
+        if stype in ("CAMERA", "RADAR_AZEL"):
+            return self.h_camera(state, uav_pos), self.jacobian_camera(state, uav_pos), True
+        if stype in ("BARO", "ALTITUDE"):
+            return self.h_baro(state), self.jacobian_baro(state), False
+        raise ValueError(f"Unknown sensor type: '{sensor_type}'")
+
     # -------------------------------------------------------------------------
     # Measurement Correction (Innovation, Kalman Gain, Joseph Form)
     # -------------------------------------------------------------------------
@@ -276,29 +307,26 @@ class ExtendedKalmanFilter:
         z = np.asarray(measurement.z, dtype=np.float64).reshape((-1, 1))
         R_cov = np.asarray(measurement.R_cov, dtype=np.float64)
 
-        if measurement.sensor_type.upper() == "RADAR":
-            z_pred = self.h_radar(self.x, effective_uav_pos)
-            H = self.jacobian_radar(self.x, effective_uav_pos)
-            y = z - z_pred
-
-        elif measurement.sensor_type.upper() == "CAMERA":
-            z_pred = self.h_camera(self.x, effective_uav_pos)
-            H = self.jacobian_camera(self.x, effective_uav_pos)
-            y = z - z_pred
-            # Angular wrapping for azimuth within [-pi, pi]
+        z_pred, H, wrap_az = self._eval_measurement_model(measurement.sensor_type, self.x, effective_uav_pos)
+        y = z - z_pred
+        if wrap_az:
             y[0, 0] = (y[0, 0] + np.pi) % (2.0 * np.pi) - np.pi
-
-        else:
-            raise ValueError(f"Unknown sensor type: '{measurement.sensor_type}'")
 
         # Innovation covariance: S = H * P * H^T + R
         S = H @ self.P @ H.T + R_cov
 
         # Compute Normalized Innovation Squared (NIS): y^T * S^(-1) * y
         try:
-            self.last_nis = float((y.T @ np.linalg.solve(S, y))[0, 0])
+            nis_val = float((y.T @ np.linalg.solve(S, y))[0, 0])
+            self.last_nis = nis_val
         except np.linalg.LinAlgError:
+            nis_val = 1.0
             self.last_nis = 1.0
+
+        # Optional Mahalanobis gate for real hardware outlier / NLOS rejection
+        if self.mahalanobis_gate is not None and nis_val > self.mahalanobis_gate:
+            self.dropped_gated_count += 1
+            return
 
         # Kalman Gain: K = P * H^T * S^(-1) via linear solve for numerical stability
         K = np.linalg.solve(S, H @ self.P).T
@@ -440,17 +468,10 @@ class ExtendedKalmanFilter:
         F_retro = self.state_transition_matrix(-delta)
         x_retro = F_retro @ self.x
 
-        if measurement.sensor_type.upper() == "RADAR":
-            z_pred = self.h_radar(x_retro, effective_uav_pos)
-            H_d = self.jacobian_radar(x_retro, effective_uav_pos)
-            y = z - z_pred
-        elif measurement.sensor_type.upper() == "CAMERA":
-            z_pred = self.h_camera(x_retro, effective_uav_pos)
-            H_d = self.jacobian_camera(x_retro, effective_uav_pos)
-            y = z - z_pred
+        z_pred, H_d, wrap_az = self._eval_measurement_model(measurement.sensor_type, x_retro, effective_uav_pos)
+        y = z - z_pred
+        if wrap_az:
             y[0, 0] = (y[0, 0] + np.pi) % (2.0 * np.pi) - np.pi
-        else:
-            raise ValueError(f"Unknown sensor type: '{measurement.sensor_type}'")
 
         # Delay-compensated effective observation matrix mapping current state x_k to delayed z_d
         H_eff = H_d @ F_retro
@@ -462,9 +483,15 @@ class ExtendedKalmanFilter:
 
         S = H_d @ P_retro @ H_d.T + R_eff
         try:
-            self.last_nis = float((y.T @ np.linalg.solve(S, y))[0, 0])
+            nis_val = float((y.T @ np.linalg.solve(S, y))[0, 0])
+            self.last_nis = nis_val
         except np.linalg.LinAlgError:
+            nis_val = 1.0
             self.last_nis = 1.0
+
+        if self.mahalanobis_gate is not None and nis_val > self.mahalanobis_gate:
+            self.dropped_gated_count += 1
+            return False
 
         # Cross-covariance between current state x_k and delayed measurement z_d (Bar-Shalom 1-step retrodiction)
         P_xz = (self.P - Q_delay) @ H_eff.T
@@ -511,19 +538,11 @@ class ExtendedKalmanFilter:
         dx_extrap[2, 0] = self.x[3, 0] * delta * kp_gain
         dx_extrap[4, 0] = self.x[5, 0] * delta * kp_gain
 
-        if measurement.sensor_type.upper() == "RADAR":
-            H_k = self.jacobian_radar(self.x, effective_uav_pos)
-            z_extrap = z_delayed + H_k @ dx_extrap
-            z_pred = self.h_radar(self.x, effective_uav_pos)
-            y = z_extrap - z_pred
-        elif measurement.sensor_type.upper() == "CAMERA":
-            H_k = self.jacobian_camera(self.x, effective_uav_pos)
-            z_extrap = z_delayed + H_k @ dx_extrap
-            z_pred = self.h_camera(self.x, effective_uav_pos)
-            y = z_extrap - z_pred
+        z_pred, H_k, wrap_az = self._eval_measurement_model(measurement.sensor_type, self.x, effective_uav_pos)
+        z_extrap = z_delayed + H_k @ dx_extrap
+        y = z_extrap - z_pred
+        if wrap_az:
             y[0, 0] = (y[0, 0] + np.pi) % (2.0 * np.pi) - np.pi
-        else:
-            raise ValueError(f"Unknown sensor type: '{measurement.sensor_type}'")
 
         # Extrapolation uncertainty: process noise Q(delta) + velocity estimation uncertainty over delta
         Q_delay = self.process_noise_covariance(delta)
@@ -536,9 +555,15 @@ class ExtendedKalmanFilter:
 
         S = H_k @ self.P @ H_k.T + R_extrap
         try:
-            self.last_nis = float((y.T @ np.linalg.solve(S, y))[0, 0])
+            nis_val = float((y.T @ np.linalg.solve(S, y))[0, 0])
+            self.last_nis = nis_val
         except np.linalg.LinAlgError:
+            nis_val = 1.0
             self.last_nis = 1.0
+
+        if self.mahalanobis_gate is not None and nis_val > self.mahalanobis_gate:
+            self.dropped_gated_count += 1
+            return False
 
         K = np.linalg.solve(S, H_k @ self.P).T
 

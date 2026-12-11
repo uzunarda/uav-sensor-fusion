@@ -10,12 +10,14 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-from src.dataset_loader import load_dataset
+from src.dataset_loader import load_dataset, load_real_sensor_dataset
 from src.dynamics import TargetState
 from src.live_engine import (
     ALL_FUSION_MODES,
     LiveUDPReceiver,
     OnlineMultiModeFusionEngine,
+    OpenSkyLiveStreamer,
+    RealSensorPacketStreamer,
     RealTimeDatasetStreamer,
     wgs84_to_local_ned,
 )
@@ -26,7 +28,7 @@ class TestLiveEngine(unittest.TestCase):
 
     def test_realtime_streamer_processes_incrementally(self):
         """Verify streamer processes measurements strictly online as clock advances."""
-        ds = load_dataset(os.path.join(REPO_ROOT, "datasets", "ntu_viral_eee_01.csv"), max_duration=15.0)
+        ds = load_dataset("ntu_viral_eee_01", max_duration=15.0)
         params = ds.recommended_filter_params()
         x0 = ds.get_state(0.0).to_vector() + params["initial_offset"]
         engine = OnlineMultiModeFusionEngine(
@@ -77,7 +79,7 @@ class TestLiveEngine(unittest.TestCase):
 
     def test_udp_receiver_loopback_end_to_end(self):
         """Verify non-blocking UDP JSON receiver feeds incoming delayed packets into online engine."""
-        ds = load_dataset(os.path.join(REPO_ROOT, "datasets", "ntu_viral_eee_01.csv"), max_duration=10.0)
+        ds = load_dataset("ntu_viral_eee_01", max_duration=10.0)
         params = ds.recommended_filter_params()
         x0 = ds.get_state(0.0).to_vector() + params["initial_offset"]
         engine = OnlineMultiModeFusionEngine(
@@ -159,6 +161,87 @@ class TestLiveEngine(unittest.TestCase):
         self.assertLess(ned[0], 1115.0)
         self.assertAlmostEqual(ned[1], 0.0, places=4)
         self.assertAlmostEqual(ned[2], -100.0, places=4)
+
+    def test_real_sensor_packet_streamer_qdrone_and_mmaud(self):
+        """Verify incremental RealSensorPacketStreamer processes real hardware UWB/Baro & Radar packets online."""
+        for ds_id in ("qdrone_field_01", "mmaud_m300"):
+            ds = load_real_sensor_dataset(ds_id, max_duration=15.0)
+            params = ds.recommended_filter_params()
+            x0 = ds.get_state(0.0).to_vector() + params["initial_offset"]
+            engine = OnlineMultiModeFusionEngine(
+                initial_state=x0,
+                initial_covariance=params["P_init"],
+                process_noise_spectral_density=params["q_continuous"],
+                max_buffer_size=300,
+                sim_duration=ds.duration_s,
+                mahalanobis_gate=params.get("mahalanobis_gate"),
+            )
+            streamer = RealSensorPacketStreamer(
+                dataset=ds,
+                engine=engine,
+                duration_s=ds.duration_s,
+                primary_latency_s=params["primary_latency_s"],
+                primary_jitter_s=params["primary_jitter_s"],
+                secondary_latency_s=params["secondary_latency_s"],
+                secondary_jitter_s=params["secondary_jitter_s"],
+                seed=42,
+            )
+            self.assertEqual(engine.total_processed("MODE_C"), 0)
+            streamer.step_to(ds.duration_s, drain_all_remaining=True)
+            self.assertTrue(streamer.is_finished)
+            self.assertGreater(engine.total_processed("MODE_C"), 30)
+            summary = engine.get_live_metrics_summary()
+            self.assertGreater(summary["oosm_count"], 5)
+            self.assertTrue(np.isfinite(summary["mode_c"]["ss_pos_rmse"]))
+            self.assertTrue(np.isfinite(summary["mode_d"]["ss_pos_rmse"]))
+
+    def test_opensky_smooth_step_no_teleport_spike(self):
+        """Verify OpenSkyLiveStreamer smoothly absorbs a 500 m ADS-B poll jump without EKF divergence."""
+        from unittest.mock import patch
+
+        x0 = np.array([1200.0, 100.0, 1200.0, 100.0, -1200.0, 0.0], dtype=np.float64)
+        P0 = np.diag([100.0**2, 20.0**2, 100.0**2, 20.0**2, 80.0**2, 15.0**2])
+        engine = OnlineMultiModeFusionEngine(x0, P0, process_noise_spectral_density=4.0, sim_duration=30.0)
+
+        snap0 = [{
+            "icao24": "abc123",
+            "callsign": "THY123",
+            "country": "Turkey",
+            "lon": 32.850,
+            "lat": 39.930,
+            "alt_m": 6000.0,
+            "vx_ned": 180.0,
+            "vy_ned": 60.0,
+            "vz_ned": 0.0,
+            "speed_ms": 189.7,
+        }]
+        # ~500 m abrupt jump on next poll
+        snap1 = [{
+            **snap0[0],
+            "lat": 39.9345,
+            "lon": 32.8535,
+            "alt_m": 6020.0,
+        }]
+
+        with patch("src.live_engine.fetch_opensky_aircraft", return_value=snap0):
+            streamer = OpenSkyLiveStreamer(engine)
+            try:
+                streamer._apply_polled_aircraft(snap0)
+                for _ in range(50):
+                    streamer.step(0.05)
+
+                streamer._apply_polled_aircraft(snap1)
+                for _ in range(100):
+                    streamer.step(0.05)
+
+                summary = engine.get_live_metrics_summary()
+                mc = summary["mode_c"]
+                self.assertGreater(engine.total_processed("MODE_C"), 50)
+                self.assertTrue(np.isfinite(mc["ss_pos_rmse"]))
+                self.assertLess(mc["ss_pos_rmse"], 40.0)
+                self.assertLess(mc["ss_nees"], 80.0)
+            finally:
+                streamer.stop()
 
 
 if __name__ == "__main__":

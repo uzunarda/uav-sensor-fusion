@@ -19,13 +19,15 @@ uav-sensor-fusion/
 ├── .agents/skills/            # Antigravity ve modern ajanlar için otomatik yetenek paketi
 │   └── uav-sensor-fusion/
 │       └── SKILL.md
-├── datasets/                 # Gerçek İHA uçuş veri setleri (NTU VIRAL & EuRoC MAV + dökümantasyon)
+├── datasets/                 # 37 gerçek İHA uçuş veri seti (4 literatür koleksiyonu + manifest)
 │   ├── README.md
-│   ├── ntu_viral_eee_01.csv
-│   ├── ntu_viral_sbs_01.csv
-│   ├── ntu_viral_spms_01.csv
-│   └── euroc_v1_02_medium.csv
+│   ├── manifest.json         # 37 gerçek uçuşun sensör şeması ve kalibrasyon metadatası
+│   ├── mmaud/                # MMAUD (5 drone: m300, avata, mavic2, mavic3, pham4 - mmWave Radar + Leica GT)
+│   ├── qdrone/               # Q-Drone UWB (13 uçuş: field, bridge, building, tunnel, indoor - PulsON P440 + Baro)
+│   ├── ntu_viral/            # NTU VIRAL (18 sekans: eee, nya, rtp, sbs, spms, tnp - Leica + IMU)
+│   └── euroc/                # EuRoC MAV (V1_02_medium - Vicon + IMU)
 ├── scripts/
+│   ├── download_datasets.py  # 4 koleksiyondan 37 gerçek uçuşu indirip kalibre eden CLI aracı
 │   └── udp_dataset_sender.py # Gerçek zamanlı UDP (JSON) sensör paketi gönderici CLI aracı
 ├── src/
 │   ├── __init__.py            # Paket dışa aktarımları
@@ -62,13 +64,17 @@ uav-sensor-fusion/
 │   ├── test_experiments.py   # Gerçek Veri Benchmark, Monte Carlo ve Gecikme Stres Testleri
 │   └── test_gui.py           # GUI Başlatma, Canlı Veri Akışı, Benchmark ve Offscreen Arayüz Testleri
 └── results/
-    ├── ekf_oosm_comparison.png    # 4 Panelli A-E Kıyaslama ve OOSM Dağılım Grafiği
-    ├── ekf_fusion_results.png     # Yüksek Çözünürlüklü 300 DPI Füzyon Yörünge Grafiği
-    ├── real_dataset_benchmark.png # Gerçek İHA Veri Seti 5-Mod Çevrimiçi Benchmark Grafiği
-    ├── monte_carlo_summary.csv    # N=20 Monte Carlo Ortalama ± Std Özeti
-    ├── monte_carlo_table.tex      # Yayın Kalitesinde LaTeX Booktabs Tablosu
-    ├── latency_stress_sweep.png   # 20-250 ms Gecikme Stres Testi (RMSE, OSPA, NEES, CPU) Grafiği
-    └── latency_stress_sweep.csv   # 20-250 ms Gecikme Stres Testi Sayısal Sonuçları
+    ├── ekf_oosm_comparison.png        # 4 Panelli A-E Kıyaslama ve OOSM Dağılım Grafiği
+    ├── ekf_fusion_results.png         # Yüksek Çözünürlüklü 300 DPI Füzyon Yörünge Grafiği
+    ├── real_dataset_benchmark.png     # Gerçek İHA Veri Seti 5-Mod Çevrimiçi Benchmark Grafiği
+    ├── collection_mmaud_benchmark.csv # MMAUD (N=5) Gerçek mmWave Radar Koleksiyon CSV Çıktısı
+    ├── collection_mmaud_table.tex     # MMAUD LaTeX Booktabs Sonuç Tablosu
+    ├── collection_qdrone_benchmark.csv# Q-Drone (N=13) Gerçek UWB+Baro Koleksiyon CSV Çıktısı
+    ├── collection_qdrone_table.tex    # Q-Drone LaTeX Booktabs Sonuç Tablosu
+    ├── monte_carlo_summary.csv        # N=20 Monte Carlo Ortalama ± Std Özeti
+    ├── monte_carlo_table.tex          # Yayın Kalitesinde LaTeX Booktabs Tablosu
+    ├── latency_stress_sweep.png       # 20-250 ms Gecikme Stres Testi (RMSE, OSPA, NEES, CPU) Grafiği
+    └── latency_stress_sweep.csv       # 20-250 ms Gecikme Stres Testi Sayısal Sonuçları
 ```
 
 ---
@@ -225,6 +231,25 @@ Tüm gerçek veri testleri `OnlineMultiModeFusionEngine` üzerinden paket bazlı
 
 *(OOSM'siz Mod B, 250 ms gecikmede `NEES = 182.892` ve `IDF1 = 0.0196` ile izi kaybederken; Mod C ve Mod D `IDF1 = 1.0000` ile hedefi kilitlemeye devam etmektedir.)*
 
+### 4.2. Çoklu Koleksiyon Gerçek Donanım Sonuçları (MMAUD & Q-Drone)
+
+Doğrudan donanım sensör paketleri içeren iki uluslararası İHA veri seti koleksiyonu (`REAL_SENSOR_PACKETS`) tam koleksiyon bazında test edilmiş ve çıktılar [collection_mmaud_benchmark.csv](results/collection_mmaud_benchmark.csv) ile [collection_qdrone_benchmark.csv](results/collection_qdrone_benchmark.csv) dosyalarına kaydedilmiştir:
+
+- **MMAUD Koleksiyonu ($N=5$ uçuş — Yuan vd., ICRA 2024, DOI: `10.1109/ICRA57147.2024.10610126`, Gerçek mmWave Radar + Leica GT, tam uçuş):**
+  - `mmaud_m300` (`532` paket, `265` OOSM): Mod B `1.301 m` → Mod C `1.284 m` (`+1.29%`), OSPA `3.126 → 2.855 m`, IDF1 `0.825 → 0.853`
+  - `mmaud_avata` (`700` paket, `348` OOSM): Mod B `0.545 m` → Mod C `0.532 m` (`+2.34%`) / Mod D `0.530 m`, OSPA `4.657 → 2.955 m`, IDF1 `0.689 → 0.772`
+  - `mmaud_mavic2` (`974` paket, `480` OOSM): Mod B `1.680 m` → Mod C `1.664 m` (`+0.93%`), OSPA `3.879 → 3.535 m`, IDF1 `0.775 → 0.800`
+  - `mmaud_mavic3` (`588` paket, `291` OOSM): Mod B `1.673 m` → Mod C `1.678 m` / Mod E `1.673 m`, OSPA `4.132 → 3.863 m`, IDF1 `0.682 → 0.714`
+  - `mmaud_pham4` (`548` paket, `273` OOSM): Mod B `1.291 m` → Mod C `1.272 m` (`+1.47%`), OSPA `3.198 → 2.890 m`, IDF1 `0.779 → 0.839`
+  - **Koleksiyon Ortalaması $\pm$ Std ($N=5$):** Mod A `$1.270 \pm 0.411$ m` | Mod B `$1.298 \pm 0.413$ m` | Mod C `$1.286 \pm 0.416$ m` (`+0.9%`) | Mod D `$1.301 \pm 0.431$ m`
+
+- **Q-Drone UWB Koleksiyonu ($N=13$ uçuş — Arjmandi vd., IEEE ITSC 2020, DOI: `10.1109/ITSC45102.2020.9294689`, PulsON P440 UWB + Barometre + Leica/Trimble GT, ilk `60.0 s`):**
+  - Açık Alan (`qdrone_field_01..03`): `field_01` Mod B `0.594 m` → Mod C `0.558 m` (`+6.0%`); `field_02` Mod B `0.384 m` → Mod C `0.344 m` (`+10.3%`, OSPA `5.098 → 4.101 m`, IDF1 `0.615 → 0.698`)
+  - Köprü (`qdrone_bridge_01..02`): `bridge_02` Mod B `0.548 m` → Mod C `0.536 m` (`+2.2%`)
+  - Kapalı Alan (`qdrone_indoor_01..03`): `indoor_01` Mod B `1.009 m` → Mod C `0.674 m` (`+33.2%`); `indoor_03` `0.204 m` (`IDF1 = 1.000`)
+  - Zorlu Çok Yollu / NLOS (`qdrone_tunnel_01..03`: `1.227–2.448 m`; `qdrone_building_01..02`: yoğun beton duvar NLOS `14.554–15.519 m`, Mod D `14.376–15.083 m`)
+  - **Koleksiyon Ortalaması $\pm$ Std ($N=13$):** Mod A `$3.240 \pm 5.080$ m` | Mod B `$3.263 \pm 5.024$ m` | Mod C `$3.240 \pm 5.083$ m` (`+0.7%`) | Mod D `$3.233 \pm 4.956$ m`
+
 ---
 
 ## 5. Kurulum ve Çalıştırma Talimatları
@@ -251,19 +276,25 @@ pip install -r requirements.txt
   ```bash
   py -m src.gui.app
   ```
+- **4 Literatür Koleksiyonundan 37 Gerçek İHA Uçuşunu İndirme ve Kalibre Etme:**
+  ```bash
+  py scripts/download_datasets.py
+  ```
 - **Gerçek İHA Veri Seti Benchmark, Monte Carlo (N=20) ve Gecikme Stres Testini Üretme:**
   ```bash
-  py src/experiments.py --dataset ntu_viral_spms_01 --mode all --mc-runs 20
+  py src/experiments.py --dataset qdrone_field_01 --mode all --mc-runs 20 --duration 60
+  py src/experiments.py --collection mmaud --duration 0
+  py src/experiments.py --collection qdrone --duration 60
   ```
 - **Gerçek Zamanlı UDP Sensör Paketi Gönderici (GUI "CANLI UDP :5005" Modu İçin):**
   ```bash
-  py scripts/udp_dataset_sender.py --dataset datasets/ntu_viral_eee_01.csv --port 5005 --speed 1.0 --duration 20.0
+  py scripts/udp_dataset_sender.py --dataset datasets/qdrone/qdrone_field_01.csv --port 5005 --speed 1.0 --duration 60.0
   ```
 - **Sentetik 5-Modlu Kıyaslama Benchmark'ını ve Grafikleri Üretme:**
   ```bash
   py src/main.py
   ```
-- **Tüm Birim ve GUI Testlerini Koşturma (27 Test):**
+- **Tüm Birim ve GUI Testlerini Koşturma:**
   ```bash
   py -m unittest discover tests -v
   ```

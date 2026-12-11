@@ -7,6 +7,7 @@ over UDP to the Tactical Radar GUI Console (default: 127.0.0.1:5005).
 
 from __future__ import annotations
 import argparse
+import csv
 import heapq
 import json
 import os
@@ -19,7 +20,12 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-from src.dataset_loader import load_dataset
+from src.dataset_loader import (
+    _detect_csv_format,
+    load_dataset,
+    load_real_sensor_dataset,
+    resolve_dataset_path,
+)
 from src.sensors import RadarSensor, CameraSensor
 
 
@@ -32,41 +38,71 @@ def stream_dataset_over_udp(
     seed: int = 42,
 ) -> int:
     """Streams asynchronous sensor packets from a real dataset over UDP in real time."""
-    ds = load_dataset(dataset_path, max_duration=duration)
-    params = ds.recommended_filter_params()
+    resolved = resolve_dataset_path(dataset_path)
+    with open(resolved, "r", encoding="utf-8", errors="ignore") as f:
+        headers = next(csv.reader(f), [])
+    fmt = _detect_csv_format(headers)
     rng = np.random.default_rng(seed)
-
-    radar = RadarSensor(
-        frequency_hz=10.0,
-        sigma_r=params["radar_sigma_m"],
-        latency_mean=params["radar_latency_s"],
-        latency_jitter_std=params["radar_jitter_s"],
-        clock_bias=0.0,
-        rng=rng,
-        enable_radar_dsp=False,
-    )
-    camera = CameraSensor(
-        frequency_hz=30.0,
-        sigma_psi=params["cam_sigma_rad"],
-        sigma_lambda=params["cam_sigma_rad"],
-        latency_mean=params["cam_latency_s"],
-        latency_jitter_std=params["cam_jitter_s"],
-        clock_bias=params["cam_clock_bias_s"],
-        rng=rng,
-        enable_image_processing=False,
-    )
 
     events = []
     seq = 0
-    for sensor, offset in [(radar, 0.0), (camera, 0.0125)]:
-        t = offset
-        while t <= ds.duration_s + 1e-9:
-            gt = ds.get_state(t)
-            uav_p = ds.get_uav_position(t)
-            meas = sensor.measure(t, gt.position, uav_pos=uav_p)
+
+    if fmt == "REAL_SENSOR_PACKETS":
+        ds = load_real_sensor_dataset(resolved, max_duration=duration if duration > 0 else None)
+        params = ds.recommended_filter_params()
+        bias_s = 0.0
+        for pkt in ds.packets:
+            is_sec = (
+                pkt.sensor_type in ("RADAR_AZEL", "CAMERA")
+                if ds.is_radar_dataset
+                else (pkt.sensor_type == "BARO" or pkt.sensor_id in ds.delayed_uwb_ids)
+            )
+            lat = params["secondary_latency_s"] if is_sec else params["primary_latency_s"]
+            jit = params["secondary_jitter_s"] if is_sec else params["primary_jitter_s"]
+            t_rx = pkt.t_capture + max(0.0, lat + float(rng.normal(0.0, jit)))
+            from src.sensors import SensorMeasurement
+            meas = SensorMeasurement(
+                t_capture=pkt.t_capture,
+                sensor_type=pkt.sensor_type,
+                z=pkt.z,
+                R_cov=pkt.R_cov,
+                t_receive=t_rx,
+                uav_pos=pkt.anchor_pos,
+            )
             seq += 1
-            heapq.heappush(events, (meas.t_receive, seq, meas, gt, uav_p))
-            t += sensor.period
+            heapq.heappush(events, (t_rx, seq, meas, pkt.gt_state, pkt.anchor_pos))
+    else:
+        ds = load_dataset(resolved, max_duration=duration if duration > 0 else None)
+        params = ds.recommended_filter_params()
+        bias_s = float(params["cam_clock_bias_s"])
+        radar = RadarSensor(
+            frequency_hz=10.0,
+            sigma_r=params["radar_sigma_m"],
+            latency_mean=params["radar_latency_s"],
+            latency_jitter_std=params["radar_jitter_s"],
+            clock_bias=0.0,
+            rng=rng,
+            enable_radar_dsp=False,
+        )
+        camera = CameraSensor(
+            frequency_hz=30.0,
+            sigma_psi=params["cam_sigma_rad"],
+            sigma_lambda=params["cam_sigma_rad"],
+            latency_mean=params["cam_latency_s"],
+            latency_jitter_std=params["cam_jitter_s"],
+            clock_bias=bias_s,
+            rng=rng,
+            enable_image_processing=False,
+        )
+        for sensor, offset in [(radar, 0.0), (camera, 0.0125)]:
+            t = offset
+            while t <= ds.duration_s + 1e-9:
+                gt = ds.get_state(t)
+                uav_p = ds.get_uav_position(t)
+                meas = sensor.measure(t, gt.position, uav_pos=uav_p)
+                seq += 1
+                heapq.heappush(events, (meas.t_receive, seq, meas, gt, uav_p))
+                t += sensor.period
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sent_count = 0

@@ -35,7 +35,7 @@ class TestTacticalRadarGUI(unittest.TestCase):
 
     def test_gui_window_initialization_and_frame_dispatch(self):
         """Verify that TacticalRadarApp initializes and handles frame updates."""
-        window = TacticalRadarApp(sim_duration=2.0, seed=42)
+        window = TacticalRadarApp(sim_duration=2.0, seed=42, default_source="SIM_6DOF")
         window.show()
         self.app.processEvents()
 
@@ -106,20 +106,31 @@ class TestTacticalRadarGUI(unittest.TestCase):
         window.close()
 
     def test_gui_real_dataset_online_streaming(self):
-        """Verify switching to real NTU VIRAL dataset uses true online processing without precomputation."""
-        window = TacticalRadarApp(sim_duration=10.0, seed=42)
+        """Verify AUTO_REAL launch, real Q-Drone/MMAUD/NTU VIRAL incremental processing, and clean UI headers."""
+        window = TacticalRadarApp(sim_duration=10.0, seed=42, default_source="AUTO_REAL")
         window.show()
         self.app.processEvents()
 
-        ntu_path = os.path.join(REPO_ROOT, "datasets", "ntu_viral_eee_01.csv")
-        window.worker.set_data_source("REAL_DATASET", dataset_path=ntu_path)
-        self.app.processEvents()
-
-        # Must not precompute packets on source switch
+        # Verify default launch selected a real dataset and zero fake "SENTETİK" header text on Tab 1
+        self.assertIn(window.worker.source_type, ("REAL_SENSOR", "REAL_DATASET"))
+        self.assertGreater(window.worker.sim_duration, 30.0)
+        self.assertNotIn("SENTETİK", window.view_live_radar.sensor_stream_panel.lbl_title.text())
         self.assertIsNotNone(window.worker._online_engine)
         self.assertEqual(window.worker._online_engine.total_processed("MODE_C"), 0)
 
-        # Advance 35 real-time ticks (~0.56s) and verify online incremental updates
+        # Advance real-time ticks on active real dataset (Q-Drone or MMAUD)
+        window.worker.play()
+        for _ in range(40):
+            window.worker._on_timer_tick()
+            self.app.processEvents()
+        self.assertGreater(window.worker._online_engine.total_processed("MODE_C"), 15)
+
+        # Switch explicitly to NTU VIRAL eee_01 and verify full-duration online streaming
+        window.worker.set_data_source("REAL_DATASET", dataset_path="ntu_viral_eee_01")
+        self.app.processEvents()
+        self.assertGreater(window.worker.sim_duration, 100.0)
+        self.assertEqual(window.worker._online_engine.total_processed("MODE_C"), 0)
+
         window.worker.play()
         for _ in range(35):
             window.worker._on_timer_tick()
@@ -138,7 +149,7 @@ class TestTacticalRadarGUI(unittest.TestCase):
         import socket
         import time
 
-        window = TacticalRadarApp(sim_duration=10.0, seed=42)
+        window = TacticalRadarApp(sim_duration=10.0, seed=42, default_source="SIM_6DOF")
         window.show()
         self.app.processEvents()
 
@@ -169,11 +180,15 @@ class TestTacticalRadarGUI(unittest.TestCase):
             window.close()
 
     def test_gui_benchmark_view_dataset_and_sweep(self):
-        """Verify BenchmarkView exposes real datasets, Monte Carlo, and Latency Sweep controls."""
-        window = TacticalRadarApp(sim_duration=4.0, seed=42)
-        self.assertGreaterEqual(window.view_benchmark.combo_dataset.count(), 7)
-        self.assertEqual(window.view_benchmark.combo_exp_type.count(), 3)
-        self.assertIsNotNone(window.view_benchmark.btn_import_live)
+        """Verify BenchmarkView uses 2-level real selectors and shows clean unpopulated startup state."""
+        window = TacticalRadarApp(sim_duration=4.0, seed=42, default_source="SIM_6DOF")
+        bv = window.view_benchmark
+        self.assertGreaterEqual(bv.combo_category.count(), 5)
+        self.assertGreaterEqual(bv.combo_dataset.count(), 1)
+        self.assertEqual(bv.combo_exp_type.count(), 4)
+        self.assertIsNotNone(bv.btn_import_live)
+        # Verify clean startup table without fake baseline values
+        self.assertEqual(bv.table.item(0, 1).text(), "--")
         window.close()
 
 

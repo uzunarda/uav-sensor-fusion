@@ -204,16 +204,18 @@ class TestRunnerView(QWidget):
             ("test_cv_dynamics", "Sabit Hızlı (CV) & 6-DOF RK4 Manevra Yörünge Doğrulaması", "HAZIR"),
             ("test_radar_jacobian_numerical", "Analitik Radar Jacobi Matrisi vs Sayısal Sonlu Farklar", "HAZIR"),
             ("test_camera_jacobian_numerical", "Analitik Kamera Jacobi Matrisi vs Sayısal Sonlu Farklar", "HAZIR"),
+            ("test_baro_jacobian_and_mahalanobis_gate", "Analitik Barometre Jacobisi & UWB/NLOS Mahalanobis Kapısı", "HAZIR"),
             ("test_radar_cfar_dsp_pipeline", "1B Radar (1/R^4) & CA-CFAR Dedektör Doğrulaması", "HAZIR"),
             ("test_camera_fpa_image_processing_pipeline", "2B Kamera FPA CFAR & Moment Centroiding Doğrulaması", "HAZIR"),
             ("test_ekf_oosm_rollback_replay", "Mod C: EKF Tamponu Geri Sarma (Rollback) & Yeniden Oynatma", "HAZIR"),
             ("test_ekf_oosm_retrodiction_mode_d", "Mod D: 1-Adımlı Retrodiction (Modifiye Kalman) Doğrulaması", "HAZIR"),
             ("test_ekf_oosm_extrapolation_mode_e", "Mod E: Kalman Predictor (Ölçümü İleri Taşıma) Doğrulaması", "HAZIR"),
             ("test_literature_metrics_ospa_nees_idf1", "Literatür Metrikleri (RMSE, MAE, OSPA, NEES, IDF1)", "HAZIR"),
-            ("test_official_datasets_present_and_valid", "Resmi Akademik Gerçek Veri Setleri (NTU VIRAL & EuRoC MAV)", "HAZIR"),
+            ("test_real_hardware_mmaud_and_qdrone_catalog", "MMAUD (Radar) + Q-Drone (UWB+Baro) + 18 NTU VIRAL Doğrulaması", "HAZIR"),
             ("test_realtime_streamer_processes_incrementally", "Anlık (Online) Paket İşleme & Gerçek Veri OOSM Doğrulaması", "HAZIR"),
+            ("test_real_sensor_packet_streamer_qdrone_and_mmaud", "Gerçek Donanım (UWB/Baro & Radar) Anlık OOSM Akışı", "HAZIR"),
             ("test_udp_receiver_loopback_end_to_end", "Evrensel Canlı UDP (:5005) Alıcı & OOSM Entegrasyonu", "HAZIR"),
-            ("test_real_dataset_benchmark_ntu_and_euroc", "Gerçek Veri Seti 5-Mod Benchmark, Monte Carlo & Gecikme Sweep", "HAZIR"),
+            ("test_real_dataset_benchmark_ntu_and_euroc", "Tekil & Toplu Koleksiyon 5-Mod Benchmark, Monte Carlo & Sweep", "HAZIR"),
         ]
 
         self.test_list.clear()

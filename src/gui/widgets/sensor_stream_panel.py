@@ -59,8 +59,8 @@ class SensorDataStreamPanel(QWidget):
         h_layout.setContentsMargins(8, 0, 8, 0)
         h_layout.setSpacing(8)
 
-        title_lbl = QLabel("[MOD-01C] SENTETİK SENSÖR VERİ AKIŞI VE GT / HAM / EKF KIYASLAMA")
-        title_lbl.setStyleSheet("""
+        self.lbl_title = QLabel("[MOD-01C] GERÇEK SENSÖR VERİ AKIŞI VE GT / HAM / EKF KIYASLAMA")
+        self.lbl_title.setStyleSheet("""
             color: #00B4D8;
             font-family: 'Consolas', 'Courier New', monospace;
             font-size: 10px;
@@ -69,7 +69,7 @@ class SensorDataStreamPanel(QWidget):
             border: none;
             background: transparent;
         """)
-        h_layout.addWidget(title_lbl)
+        h_layout.addWidget(self.lbl_title)
         h_layout.addStretch(1)
 
         self.lbl_pkt_counter = QLabel("PKT: #0000  |  SON GECİKME: 0.0 ms")
@@ -109,14 +109,15 @@ class SensorDataStreamPanel(QWidget):
             line2_default="R_gt: 0000.0m | AZ: +00.0° EL: +00.0°",
         )
 
-        # Column 1: Synthetic Raw Sensor (Üretilen Gürültülü Ölçüm)
-        self.lbl_raw_meas, self.lbl_raw_cart = self._create_comparison_column(
+        # Column 1: Raw Sensor (Gerçek Donanım / Sentetik Ölçüm)
+        self.lbl_raw_meas, self.lbl_raw_cart, self.lbl_raw_col_title = self._create_comparison_column(
             cmp_grid,
             col=1,
-            title="SENTETİK HAM SENSÖR [RAW Z_k]",
+            title="HAM SENSÖR ÖLÇÜMÜ [RAW Z_k]",
             accent="#F59E0B",
             line1_default="R_m : 0000.0m | AZ: +00.0° EL: +00.0°",
             line2_default="HAM : K:+0000.0 D:+0000.0 İRT:000.0m",
+            return_title=True,
         )
 
         # Column 2: EKF Fused Estimate (EKF Füzyon Kestirimi)
@@ -132,7 +133,7 @@ class SensorDataStreamPanel(QWidget):
         root_layout.addWidget(cmp_frame)
 
         # =====================================================================
-        # 3. Live Scrolling Synthetic Sensor Packet Table
+        # 3. Live Scrolling Sensor Packet Table
         # =====================================================================
         self.table = QTableWidget()
         self.table.setColumnCount(7)
@@ -142,8 +143,8 @@ class SensorDataStreamPanel(QWidget):
             "T_CAP (s)",
             "T_RX (s)",
             "GECİKME",
-            "SENTETİK HAM ÖLÇÜM (z_k)",
-            "GÜRÜLTÜ (ε) / DURUM",
+            "HAM ÖLÇÜM (z_k)",
+            "KALINTI / DURUM",
         ])
         self.table.verticalHeader().setVisible(False)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -207,7 +208,8 @@ class SensorDataStreamPanel(QWidget):
         accent: str,
         line1_default: str,
         line2_default: str,
-    ) -> tuple[QLabel, QLabel]:
+        return_title: bool = False,
+    ):
         """Creates a sharp, military-grade comparison cell."""
         cell = QFrame()
         cell.setStyleSheet(f"""
@@ -255,10 +257,50 @@ class SensorDataStreamPanel(QWidget):
         vbox.addWidget(lbl_line2)
 
         grid.addWidget(cell, 0, col)
+        if return_title:
+            return lbl_line1, lbl_line2, lbl_title
         return lbl_line1, lbl_line2
 
+    def set_source_info(self, source_type: str, sensor_kind: str = "", label: str = "") -> None:
+        """Updates panel headers & table column titles cleanly to match active data source."""
+        self._last_seq_id = -1
+        if source_type == "REAL_SENSOR":
+            if "RADAR" in sensor_kind:
+                self.lbl_title.setText(f"[MOD-01C] GERÇEK MMWAVE RADAR AKIŞI — {label}")
+                self.lbl_raw_col_title.setText("GERÇEK MMWAVE RADAR [RAW Z_k]")
+                meas_hdr = "GERÇEK RADAR ÖLÇÜMÜ (z_k)"
+            else:
+                self.lbl_title.setText(f"[MOD-01C] GERÇEK UWB+BARO AKIŞI — {label}")
+                self.lbl_raw_col_title.setText("GERÇEK UWB / BARO [RAW Z_k]")
+                meas_hdr = "GERÇEK DONANIM ÖLÇÜMÜ (z_k)"
+            delta_hdr = "KALINTI (δ) / OOSM"
+        elif source_type == "REAL_DATASET":
+            self.lbl_title.setText(f"[MOD-01C] GERÇEK UÇUŞ VERİSİ [ANLIK] — {label}")
+            self.lbl_raw_col_title.setText("ANLIK SENSÖR MODELİ [RAW Z_k]")
+            meas_hdr = "ANLIK SENSÖR ÖLÇÜMÜ (z_k)"
+            delta_hdr = "KALINTI / OOSM DURUM"
+        elif source_type == "LIVE_UDP":
+            self.lbl_title.setText(f"[MOD-01C] CANLI UDP AĞ PAKETLERİ — {label}")
+            self.lbl_raw_col_title.setText("GELEN UDP PAKETİ [RAW Z_k]")
+            meas_hdr = "UDP SENSÖR ÖLÇÜMÜ (z_k)"
+            delta_hdr = "KALINTI / DURUM"
+        elif source_type == "LIVE_OPENSKY":
+            self.lbl_title.setText(f"[MOD-01C] CANLI OPENSKY ADS-B AKIŞI — {label}")
+            self.lbl_raw_col_title.setText("CANLI UÇAK SENSÖRÜ [RAW Z_k]")
+            meas_hdr = "SENSÖR ÖLÇÜMÜ (z_k)"
+            delta_hdr = "KALINTI / OOSM DURUM"
+        else:
+            self.lbl_title.setText("[MOD-01C] SENTETİK SENSÖR VERİ AKIŞI VE GT / HAM / EKF KIYASLAMA")
+            self.lbl_raw_col_title.setText("SENTETİK HAM SENSÖR [RAW Z_k]")
+            meas_hdr = "SENTETİK HAM ÖLÇÜM (z_k)"
+            delta_hdr = "GÜRÜLTÜ (ε) / DURUM"
+
+        self.table.setHorizontalHeaderLabels([
+            "PKT#", "SENSÖR", "T_CAP (s)", "T_RX (s)", "GECİKME", meas_hdr, delta_hdr
+        ])
+
     def update_frame(self, frame: SimulationFrame) -> None:
-        """Updates synthetic data comparison cards and live scrolling packet table."""
+        """Updates comparison cards and live scrolling packet table."""
         # 1. Update Ground Truth Column
         gt_x, gt_y, gt_z = frame.target_gt_pos[0], frame.target_gt_pos[1], frame.target_gt_pos[2]
         gt_alt = -gt_z
@@ -273,7 +315,7 @@ class SensorDataStreamPanel(QWidget):
             lam_gt = float(np.degrees(np.arcsin(np.clip(rel[2] / max(r_gt, 1e-6), -1.0, 1.0))))
         self.lbl_gt_polar.setText(f"R_gt:{r_gt:6.1f}m | AZ:{psi_gt:+6.2f}° EL:{lam_gt:+6.2f}°")
 
-        # 2. Update Synthetic Raw Sensor Column
+        # 2. Update Raw Sensor Column
         r_meas_str = f"{frame.latest_radar_meas:6.1f}m" if frame.latest_radar_meas is not None else "  --  "
         if frame.latest_cam_meas is not None:
             psi_m, lam_m = frame.latest_cam_meas
@@ -285,8 +327,10 @@ class SensorDataStreamPanel(QWidget):
         if frame.latest_raw_pos is not None:
             rx, ry, rz = frame.latest_raw_pos[0], frame.latest_raw_pos[1], frame.latest_raw_pos[2]
             self.lbl_raw_cart.setText(f"HAM : K:{rx:+7.1f} D:{ry:+7.1f} İRT:{-rz:5.1f}m")
+        elif frame.latest_raw_type in ("UWB", "BARO", "UWB_RANGE", "ALTITUDE"):
+            self.lbl_raw_cart.setText("HAM : ÇOKLU ANKOR UWB + BARO (3B EKF)")
         else:
-            self.lbl_raw_cart.setText("HAM : İLK RADAR+EO EŞLEŞMESİ BEKLENİYOR")
+            self.lbl_raw_cart.setText("HAM : İLK SENSÖR EŞLEŞMESİ BEKLENİYOR")
 
         # 3. Update EKF Fusion Column
         ex, ey, ez = frame.ekf_pos[0], frame.ekf_pos[1], frame.ekf_pos[2]
@@ -309,9 +353,18 @@ class SensorDataStreamPanel(QWidget):
 
         font_mono = QFont("Consolas", 9)
         font_bold = QFont("Consolas", 9, QFont.Weight.Bold)
+        label_map = {
+            "RADAR": "RADAR",
+            "RADAR_AZEL": "R-AZEL",
+            "CAMERA": "EO/IR",
+            "UWB": "UWB",
+            "UWB_RANGE": "UWB",
+            "BARO": "BARO",
+            "ALTITUDE": "BARO",
+        }
 
         for r_idx, pkt in enumerate(packets):
-            sensor_label = "RADAR" if pkt.sensor_type == "RADAR" else "EO/IR"
+            sensor_label = label_map.get(pkt.sensor_type.upper(), pkt.sensor_type[:6])
             status_combined = f"{pkt.noise_delta_str} [{pkt.status}]"
 
             row_vals = [
@@ -340,7 +393,7 @@ class SensorDataStreamPanel(QWidget):
                         item.setBackground(QColor(55, 32, 8))
                 elif pkt.status == "NAIVE-DELAY" and c_idx == 6:
                     item.setForeground(QColor("#EF4444"))
-                elif pkt.sensor_type == "RADAR":
+                elif pkt.sensor_type.upper() in ("RADAR", "UWB", "UWB_RANGE"):
                     item.setForeground(QColor("#10B981") if c_idx == 1 else QColor("#B8D4C8"))
                 else:
                     item.setForeground(QColor("#38BDF8") if c_idx == 1 else QColor("#B8C8D8"))

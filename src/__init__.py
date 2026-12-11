@@ -13,10 +13,21 @@ from .metrics import (
     compute_track_continuity_and_idf1,
     evaluate_Comprehensive_metrics,
 )
-from .dataset_loader import RealTrajectoryDataset, DatasetMetadata, load_dataset, list_available_datasets
+from .dataset_loader import (
+    RealTrajectoryDataset,
+    RealHardwarePacket,
+    RealSensorPacketDataset,
+    DatasetMetadata,
+    load_dataset,
+    load_real_sensor_dataset,
+    load_dataset_manifest,
+    resolve_dataset_path,
+    list_available_datasets,
+)
 from .live_engine import (
     OnlineMultiModeFusionEngine,
     RealTimeDatasetStreamer,
+    RealSensorPacketStreamer,
     LiveUDPReceiver,
     OpenSkyLiveStreamer,
 )
@@ -34,11 +45,17 @@ __all__ = [
     "compute_track_continuity_and_idf1",
     "evaluate_Comprehensive_metrics",
     "RealTrajectoryDataset",
+    "RealHardwarePacket",
+    "RealSensorPacketDataset",
     "DatasetMetadata",
     "load_dataset",
+    "load_real_sensor_dataset",
+    "load_dataset_manifest",
+    "resolve_dataset_path",
     "list_available_datasets",
     "OnlineMultiModeFusionEngine",
     "RealTimeDatasetStreamer",
+    "RealSensorPacketStreamer",
     "LiveUDPReceiver",
     "OpenSkyLiveStreamer",
 ]

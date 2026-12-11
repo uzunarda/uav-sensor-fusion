@@ -60,7 +60,7 @@ class TacticalRadarApp(QMainWindow):
     Tactical Command Center Desktop Application.
     """
 
-    def __init__(self, sim_duration: float = 20.0, seed: int = 42) -> None:
+    def __init__(self, sim_duration: float = 20.0, seed: int = 42, default_source: str = "AUTO_REAL") -> None:
         super().__init__()
         self.setWindowTitle("İHA HAVA SAHASI FARKINDALIK VE ÇOK SENSÖRLÜ EKF FÜZYON KOMUTA MERKEZİ")
         self.resize(1600, 960)
@@ -70,7 +70,12 @@ class TacticalRadarApp(QMainWindow):
         self._apply_dark_theme()
 
         # Shared Simulation Worker Engine & 3D Three.js Simulation Bridge Server
-        self.worker = SimulationWorker(sim_duration=sim_duration, seed=seed, parent=self)
+        self.worker = SimulationWorker(
+            sim_duration=sim_duration,
+            seed=seed,
+            default_source=default_source,
+            parent=self,
+        )
         self.sim3d_server = Sim3DBridgeServer(worker=self.worker)
 
         # Build Main View Hierarchy
@@ -390,7 +395,8 @@ class TacticalRadarApp(QMainWindow):
         """)
         self.setStatusBar(self.status_bar)
         self.worker.source_status_changed.connect(self.status_bar.showMessage)
-        self.status_bar.showMessage("SİSTEM DURUMU: [AKTİF] // 4 Operasyonel Modül ve Canlı Sentetik Veri Akışı Hazır. [Mod C - OOSM Rollback/Replay]")
+        self.lbl_top_sensors.setText(f"KAYNAK: {self.worker.source_label}")
+        self.status_bar.showMessage(f"SİSTEM DURUMU: [AKTİF] // Kaynak: {self.worker.source_label} [Mod C - OOSM Rollback]")
 
     def _create_top_badge(self, layout: QHBoxLayout, text: str, color: str) -> QLabel:
         """Creates a boxed technical telemetry indicator in the top header strip."""
@@ -413,10 +419,10 @@ class TacticalRadarApp(QMainWindow):
         """Switches active workspace view."""
         self.stacked_widget.setCurrentIndex(page_index)
         page_titles = [
-            "[01] CANLI TAKTİK RADAR, 3B YÖRÜNGE VE SENTETİK SENSÖR VERİ AKIŞI",
-            "[02] AŞAMA 2 ANALİTİK BENCHMARK VE PERFORMANS RAPORU",
+            "[01] CANLI TAKTİK RADAR, 3B YÖRÜNGE VE ÇOK SENSÖRLÜ VERİ AKIŞI",
+            "[02] ANALİTİK BENCHMARK, KOLEKSİYON ANALİZİ & GECİKME STRES TESTİ",
             "[03] SİSTEM TEŞHİS VE BİRİM TESTLERİ DOĞRULAMA KONSOLU",
-            "[04] SENTETİK SENSÖR GECİKMELERİ VE EKF KONFİGÜRASYONU",
+            "[04] SENSÖR GECİKMELERİ VE EKF KONFİGÜRASYONU",
         ]
         if 0 <= page_index < len(page_titles):
             self.status_bar.showMessage(f"AKTİF MODÜL -> {page_titles[page_index]}")
@@ -426,10 +432,8 @@ class TacticalRadarApp(QMainWindow):
         self.sim3d_server.invalidate_cache()
         self.nav_group.buttons()[0].setChecked(True)
         self.stacked_widget.setCurrentIndex(0)
-        self.lbl_top_sensors.setText(
-            f"SENSÖR HATTI: RADAR {self.worker.radar_freq_hz:.0f}Hz | EO/IR {self.worker.cam_freq_hz:.0f}Hz [{self.worker.scenario_type}]"
-        )
-        self.status_bar.showMessage("DURUM: [GÜNCELLENDİ] // Yeni sensör, RK4 manevra ve EKF parametreleriyle canlı sentetik veri akışı başlatıldı.")
+        self.lbl_top_sensors.setText(f"KAYNAK: {self.worker.source_label}")
+        self.status_bar.showMessage("DURUM: [GÜNCELLENDİ] // Yeni sensör ve EKF parametreleriyle canlı veri akışı başlatıldı.")
         self.worker.play()
 
     def launch_3d_simulator(self, open_browser: bool = True) -> str:

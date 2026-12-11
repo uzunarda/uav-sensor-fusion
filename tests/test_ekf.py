@@ -410,6 +410,35 @@ class TestEKFSystem(unittest.TestCase):
         true_r_near = float(np.linalg.norm(near_target - uav_pos))
         self.assertAlmostEqual(float(m_near.z[0]), true_r_near, delta=25.0)
 
+    def test_baro_jacobian_and_mahalanobis_gate(self):
+        """Verify analytical Barometer Jacobian against finite differences and UWB/Baro outlier gating."""
+        ekf = ExtendedKalmanFilter(
+            initial_state=np.array([15.0, 1.0, -10.0, -0.5, -12.0, 0.2]),
+            initial_covariance=np.diag([0.5, 0.2, 0.5, 0.2, 0.5, 0.2]),
+            mahalanobis_gate=16.0,
+        )
+        eps = 1e-6
+        H_baro = ekf.jacobian_baro(ekf.x)
+        H_num = np.zeros_like(H_baro)
+        for i in range(6):
+            xp = ekf.x.copy()
+            xm = ekf.x.copy()
+            xp[i, 0] += eps
+            xm[i, 0] -= eps
+            H_num[0, i] = (ekf.h_baro(xp)[0, 0] - ekf.h_baro(xm)[0, 0]) / (2.0 * eps)
+        np.testing.assert_allclose(H_baro, H_num, atol=1e-5)
+
+        # Valid Barometer and UWB update should be accepted
+        ekf.update(SensorMeasurement(0.1, "BARO", np.array([12.1]), np.array([[0.25**2]]), t_receive=0.1))
+        ekf.update(SensorMeasurement(0.2, "UWB", np.array([21.8]), np.array([[0.30**2]]), t_receive=0.2, uav_pos=np.array([0.0, 0.0, 0.0])))
+        self.assertEqual(ekf.dropped_gated_count, 0)
+
+        # Severe 50m UWB NLOS outlier should be gated out safely without corrupting state
+        x_before = ekf.x.copy()
+        ekf.update(SensorMeasurement(0.3, "UWB", np.array([75.0]), np.array([[0.30**2]]), t_receive=0.3, uav_pos=np.array([0.0, 0.0, 0.0])))
+        self.assertEqual(ekf.dropped_gated_count, 1)
+        np.testing.assert_allclose(ekf.x[[0, 2, 4]], x_before[[0, 2, 4]], atol=0.3)
+
 
 if __name__ == "__main__":
     unittest.main()

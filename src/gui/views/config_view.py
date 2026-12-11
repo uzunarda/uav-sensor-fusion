@@ -54,7 +54,7 @@ class ConfigView(QWidget):
         t_layout = QHBoxLayout(title_box)
         t_layout.setContentsMargins(6, 4, 6, 4)
 
-        header_lbl = QLabel("[MOD-04] SENTETİK SENSÖR GECİKMELERİ, SAAT KAYMASI VE EKF PARAMETRE KONFİGÜRASYONU")
+        header_lbl = QLabel("[MOD-04] SENSÖR GECİKMELERİ, SAAT KAYMASI VE CANLI EKF PARAMETRE KONFİGÜRASYONU")
         header_lbl.setStyleSheet("color: #F59E0B; font-family: 'Consolas', monospace; font-size: 11px; font-weight: bold; letter-spacing: 0.8px; border: none;")
         t_layout.addWidget(header_lbl)
         t_layout.addStretch()
@@ -342,10 +342,11 @@ class ConfigView(QWidget):
         self.spin_buffer_size.setValue(150)
         self.combo_scenario.setCurrentIndex(2)
         self.combo_uav_dyn.setCurrentIndex(1)
-        self.lbl_feedback.setText("[BİLGİ] Değerler fabrika varsayılanlarına döndürüldü.")
+        self.worker.custom_config_active = False
+        self.lbl_feedback.setText("[BİLGİ] Değerler veri seti kalibrasyon varsayılanlarına döndürüldü.")
 
     def _apply_custom_parameters(self) -> None:
-        """Applies all sensor and EKF parameters to worker and triggers re-simulation."""
+        """Applies all sensor and EKF parameters to worker and restarts active stream / simulation."""
         self.worker.radar_freq_hz = float(self.spin_radar_freq.value())
         self.worker.radar_sigma_m = float(self.spin_radar_sigma.value())
         self.worker.radar_latency_s = float(self.spin_radar_latency.value()) / 1000.0
@@ -362,10 +363,11 @@ class ConfigView(QWidget):
         scen_map = ["CV", "CT", "EVASIVE"]
         self.worker.scenario_type = scen_map[self.combo_scenario.currentIndex()]
         self.worker.uav_motion_enabled = (self.combo_uav_dyn.currentIndex() == 1)
+        self.worker.custom_config_active = True
 
-        self.lbl_feedback.setText("[İŞLENİYOR] Sentetik veriler ve EKF yörüngeleri yeniden hesaplanıyor...")
+        self.lbl_feedback.setText("[İŞLENİYOR] Aktif sensör akışı ve EKF filtreleri yeni parametrelerle başlatılıyor...")
         self.worker.recompute_all_modes()
         self.worker.reset()
 
-        self.lbl_feedback.setText("[AKTİF] Yeni parametreler canlı sentetik veri akışına uygulandı.")
+        self.lbl_feedback.setText("[AKTİF] Yeni sensör gecikmesi ve EKF parametreleri aktif veri akışına uygulandı.")
         self.applied_parameters.emit()

@@ -98,13 +98,15 @@ uav-sensor-fusion/
 ├── .agents/skills/            # Otomatik keşfedilen modüler ajan yetenekleri
 │   └── uav-sensor-fusion/
 │       └── SKILL.md
-├── datasets/                  # Gerçek İHA uçuş veri setleri (NTU VIRAL & EuRoC MAV)
+├── datasets/                  # 37 gerçek İHA uçuş veri seti (4 literatür koleksiyonu + manifest)
 │   ├── README.md
-│   ├── ntu_viral_eee_01.csv
-│   ├── ntu_viral_sbs_01.csv
-│   ├── ntu_viral_spms_01.csv
-│   └── euroc_v1_02_medium.csv
+│   ├── manifest.json          # Otomatik keşfedilen 37 gerçek uçuş ve sensör metadatası
+│   ├── mmaud/                 # MMAUD (5 drone: m300, avata, mavic2, mavic3, pham4 - mmWave Radar + Leica GT)
+│   ├── qdrone/                # Q-Drone UWB (13 uçuş: field, bridge, building, tunnel, indoor - PulsON P440 + Baro)
+│   ├── ntu_viral/             # NTU VIRAL (18 sekans: eee, nya, rtp, sbs, spms, tnp - Leica + IMU)
+│   └── euroc/                 # EuRoC MAV (V1_02_medium - Vicon + IMU)
 ├── scripts/
+│   ├── download_datasets.py   # 4 koleksiyondan 37 gerçek uçuşu indirip kalibre eden CLI aracı
 │   └── udp_dataset_sender.py  # Gerçek zamanlı UDP (JSON) sensör akışı gönderici CLI
 ├── src/
 │   ├── dynamics.py            # Hedef dinamikleri ve analitik yörünge üreteci (CV, CT, Evasive 6-DOF)
@@ -138,13 +140,17 @@ uav-sensor-fusion/
 │   ├── test_experiments.py    # Gerçek veri benchmark, Monte Carlo ve gecikme stres testleri
 │   └── test_gui.py            # GUI başlatma, canlı akış dispatch ve offscreen testleri
 └── results/
-    ├── ekf_oosm_comparison.png       # 4 Panelli benchmark kıyaslama grafiği
-    ├── ekf_fusion_results.png        # Yüksek çözünürlüklü füzyon grafiği
-    ├── real_dataset_benchmark.png    # Gerçek veri seti 5-mod çevrimiçi benchmark grafiği
-    ├── monte_carlo_summary.csv       # Monte Carlo ortalama ± std CSV özeti
-    ├── monte_carlo_table.tex         # LaTeX booktabs sonuç tablosu
-    ├── latency_stress_sweep.png      # 20-250 ms gecikme stres testi grafiği
-    └── latency_stress_sweep.csv      # 20-250 ms gecikme stres testi CSV çıktısı
+    ├── ekf_oosm_comparison.png        # 4 Panelli benchmark kıyaslama grafiği
+    ├── ekf_fusion_results.png         # Yüksek çözünürlüklü füzyon grafiği
+    ├── real_dataset_benchmark.png     # Gerçek veri seti 5-mod çevrimiçi benchmark grafiği
+    ├── collection_mmaud_benchmark.csv # MMAUD (5 İHA) gerçek mmWave radar 5-mod CSV çıktısı
+    ├── collection_mmaud_table.tex     # MMAUD LaTeX booktabs tablosu
+    ├── collection_qdrone_benchmark.csv# Q-Drone (13 uçuş) gerçek UWB+Baro 5-mod CSV çıktısı
+    ├── collection_qdrone_table.tex    # Q-Drone LaTeX booktabs tablosu
+    ├── monte_carlo_summary.csv        # Monte Carlo ortalama ± std CSV özeti
+    ├── monte_carlo_table.tex          # LaTeX booktabs sonuç tablosu
+    ├── latency_stress_sweep.png       # 20-250 ms gecikme stres testi grafiği
+    └── latency_stress_sweep.csv       # 20-250 ms gecikme stres testi CSV çıktısı
 ```
 
 ---

@@ -106,11 +106,15 @@ class Trajectory3DDisplay(QWidget):
         self.layout.addWidget(self.gl_widget, stretch=1)
 
         # 1. 3D Ground Grid (meters)
-        grid = gl.GLGridItem()
-        grid.setSize(x=3600, y=3600, z=0)
-        grid.setSpacing(x=300, y=300, z=0)
-        grid.setColor(QColor(20, 60, 90, 80))
-        self.gl_widget.addItem(grid)
+        self.gl_grid = gl.GLGridItem()
+        self.gl_grid.setSize(x=3600, y=3600, z=0)
+        self.gl_grid.setSpacing(x=300, y=300, z=0)
+        self.gl_grid.setColor(QColor(20, 60, 90, 80))
+        self.gl_widget.addItem(self.gl_grid)
+        self._gl_scale_ref: float = 2500.0
+        self._last_uav_heading: float = 0.0
+        self._last_tgt_heading: float = 0.0
+        self._last_uav_pos_3d: Optional[np.ndarray] = None
 
         # 2. Build 3D Coordinate Axes with Ticks and Labels
         self._build_coordinate_axes()
@@ -180,19 +184,66 @@ class Trajectory3DDisplay(QWidget):
         self.gl_uav_point = gl.GLScatterPlotItem(
             pos=np.array([[0.0, 0.0, 150.0]]),
             color=(0.0, 1.0, 1.0, 1.0),
-            size=14,
+            size=8,
             pxMode=True,
         )
         self.gl_widget.addItem(self.gl_uav_point)
 
-        # 9. 3D Target Symbol (Green circle)
+        self.gl_uav_mesh = gl.GLLinePlotItem(
+            pos=np.zeros((2, 3), dtype=np.float32),
+            color=(0.22, 0.85, 1.0, 1.0),
+            width=2.6,
+            antialias=True,
+            mode="lines",
+        )
+        self.gl_widget.addItem(self.gl_uav_mesh)
+
+        # 9. 3D Target Symbol & Aircraft Wireframe (Green)
         self.gl_tgt_point = gl.GLScatterPlotItem(
             pos=np.zeros((1, 3)),
             color=(0.0, 1.0, 0.4, 1.0),
-            size=12,
+            size=7,
             pxMode=True,
         )
         self.gl_widget.addItem(self.gl_tgt_point)
+
+        self.gl_tgt_mesh = gl.GLLinePlotItem(
+            pos=np.zeros((2, 3), dtype=np.float32),
+            color=(0.06, 0.96, 0.52, 1.0),
+            width=2.8,
+            antialias=True,
+            mode="lines",
+        )
+        self.gl_widget.addItem(self.gl_tgt_mesh)
+
+    @staticmethod
+    def _wireframe_aircraft_segments(pos_xyz: np.ndarray, heading_rad: float, scale: float) -> np.ndarray:
+        """Generates 3D wireframe aircraft line segments (fuselage, swept wings, tailplanes, fin)."""
+        s_val = float(scale)
+        # Local frame: X=right wing, Y=forward nose, Z=up
+        segs = np.array([
+            # Fuselage spine
+            [0.0, 1.4, 0.0], [0.0, -1.1, 0.0],
+            # Main swept wings
+            [0.0, 0.35, 0.0], [1.25, -0.35, 0.0],
+            [0.0, 0.35, 0.0], [-1.25, -0.35, 0.0],
+            # Trailing wing brace
+            [1.25, -0.35, 0.0], [0.0, -0.25, 0.0],
+            [-1.25, -0.35, 0.0], [0.0, -0.25, 0.0],
+            # Horizontal tailplanes
+            [0.0, -0.75, 0.0], [0.60, -1.10, 0.0],
+            [0.0, -0.75, 0.0], [-0.60, -1.10, 0.0],
+            # Vertical tail fin
+            [0.0, -0.70, 0.0], [0.0, -1.05, 0.45],
+            [0.0, -1.05, 0.45], [0.0, -1.10, 0.0],
+        ], dtype=np.float64) * s_val
+
+        sin_h = float(np.sin(heading_rad))
+        cos_h = float(np.cos(heading_rad))
+        rx = segs[:, 0] * cos_h + segs[:, 1] * sin_h + float(pos_xyz[0])
+        ry = -segs[:, 0] * sin_h + segs[:, 1] * cos_h + float(pos_xyz[1])
+        rz = segs[:, 2] + float(pos_xyz[2])
+        return np.column_stack([rx, ry, rz]).astype(np.float32)
 
     def _build_coordinate_axes(self) -> None:
         """Constructs dedicated, high-visibility 3D coordinate axes with distance ticks and labels."""
@@ -332,9 +383,10 @@ class Trajectory3DDisplay(QWidget):
                     pts_ekf = np.column_stack([ekf_history[:, 1], ekf_history[:, 0], -ekf_history[:, 2]])
                     self.gl_ekf_line.setData(pos=pts_ekf)
 
-                # Update UAV 3D Trail and Target points
-                if frame.timestamp <= 0.05 or frame.timestamp < self._last_gl_ts:
+                # Update UAV 3D Trail, Target points, and 3D Aircraft Wireframes
+                if frame.timestamp <= 0.05 or frame.timestamp < self._last_gl_ts - 0.6:
                     self._uav_3d_hist = [uav_disp]
+                    self._last_uav_pos_3d = uav_disp.copy()
                 else:
                     self._uav_3d_hist.append(uav_disp)
                 self._last_gl_ts = frame.timestamp
@@ -342,6 +394,32 @@ class Trajectory3DDisplay(QWidget):
                     self.gl_uav_line.setData(pos=np.array(self._uav_3d_hist))
                 self.gl_uav_point.setData(pos=np.array([uav_disp]))
                 self.gl_tgt_point.setData(pos=np.array([tgt_disp]))
+
+                if self._last_uav_pos_3d is not None:
+                    d_uav = uav_disp - self._last_uav_pos_3d
+                    if np.hypot(d_uav[0], d_uav[1]) > 0.05:
+                        self._last_uav_heading = float(np.arctan2(d_uav[0], d_uav[1]))
+                    else:
+                        self._last_uav_heading = float(np.arctan2(tgt_disp[0] - uav_disp[0], tgt_disp[1] - uav_disp[1]))
+                self._last_uav_pos_3d = uav_disp.copy()
+
+                ve = float(frame.ekf_vel[1])
+                vn = float(frame.ekf_vel[0])
+                if np.hypot(ve, vn) > 0.20:
+                    self._last_tgt_heading = float(np.arctan2(ve, vn))
+                elif len(ekf_history) >= 2:
+                    de = float(ekf_history[-1, 1] - ekf_history[max(0, len(ekf_history) - 4), 1])
+                    dn = float(ekf_history[-1, 0] - ekf_history[max(0, len(ekf_history) - 4), 0])
+                    if np.hypot(de, dn) > 0.05:
+                        self._last_tgt_heading = float(np.arctan2(de, dn))
+
+                ac_scale = max(0.75, min(75.0, self._gl_scale_ref * 0.032))
+                self.gl_uav_mesh.setData(
+                    pos=self._wireframe_aircraft_segments(uav_disp, self._last_uav_heading, ac_scale * 0.90)
+                )
+                self.gl_tgt_mesh.setData(
+                    pos=self._wireframe_aircraft_segments(tgt_disp, self._last_tgt_heading, ac_scale)
+                )
 
                 # Update Approach LOS Vector: [UAV -> Target]
                 los_pts = np.vstack([uav_disp, tgt_disp])
@@ -368,3 +446,40 @@ class Trajectory3DDisplay(QWidget):
                 self.fb_tgt_point.setData([dist_ekf[-1]], [alt_ekf[-1]])
 
             self.fb_uav_point.setData([0.0], [-frame.uav_pos[2]])
+
+    def reset_focus(
+        self,
+        source_type: str,
+        anchor_tgt_ned: Optional[np.ndarray] = None,
+        anchor_uav_ned: Optional[np.ndarray] = None,
+    ) -> None:
+        """Adjusts 3D OpenGL camera framing and adaptive grid spacing for compact real flights vs 6-DOF."""
+        if not self.use_gl:
+            return
+        try:
+            self._last_uav_pos_3d = None
+            if source_type == "SIM_6DOF":
+                self._gl_scale_ref = 2500.0
+                self.gl_grid.resetTransform()
+                self.gl_grid.setSize(x=3600, y=3600, z=0)
+                self.gl_grid.setSpacing(x=300, y=300, z=0)
+                self.gl_widget.setCameraPosition(pos=QVector3D(0.0, 400.0, 200.0), distance=2500, elevation=28, azimuth=-60)
+            elif anchor_tgt_ned is not None and anchor_uav_ned is not None:
+                mid = 0.5 * (anchor_tgt_ned + anchor_uav_ned)
+                span = float(np.linalg.norm(anchor_tgt_ned - anchor_uav_ned))
+                cam_dist = max(28.0, span * 2.2)
+                self._gl_scale_ref = cam_dist
+                grid_sz = max(40.0, cam_dist * 1.8)
+                grid_sp = 5.0 if grid_sz <= 80.0 else (20.0 if grid_sz <= 300.0 else 200.0)
+                self.gl_grid.resetTransform()
+                self.gl_grid.setSize(x=grid_sz, y=grid_sz, z=0)
+                self.gl_grid.setSpacing(x=grid_sp, y=grid_sp, z=0)
+                self.gl_grid.translate(float(mid[1]), float(mid[0]), 0.0)
+                self.gl_widget.setCameraPosition(
+                    pos=QVector3D(float(mid[1]), float(mid[0]), float(-mid[2])),
+                    distance=cam_dist,
+                    elevation=28,
+                    azimuth=-60,
+                )
+        except Exception:
+            pass

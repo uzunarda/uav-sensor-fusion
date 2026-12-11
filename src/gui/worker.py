@@ -9,7 +9,10 @@ Supports:
 """
 
 from __future__ import annotations
+import csv
 import os
+import threading
+import time
 from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
@@ -20,12 +23,20 @@ from src.sensors import RadarSensor, CameraSensor, SensorMeasurement, reconstruc
 from src.simulator import AsyncSensorEventSimulator
 from src.ekf import ExtendedKalmanFilter
 from src.metrics import compute_nees_series, compute_ospa_series, compute_track_continuity_and_idf1
-from src.dataset_loader import load_dataset, load_sensor_packets_csv, _detect_csv_format
+from src.dataset_loader import (
+    _detect_csv_format,
+    load_dataset,
+    load_dataset_manifest,
+    load_real_sensor_dataset,
+    load_sensor_packets_csv,
+    resolve_dataset_path,
+)
 from src.live_engine import (
     ALL_FUSION_MODES,
     LiveUDPReceiver,
     OnlineMultiModeFusionEngine,
     OpenSkyLiveStreamer,
+    RealSensorPacketStreamer,
     RealTimeDatasetStreamer,
     SimulationFrame,
     SyntheticPacketRecord,
@@ -48,6 +59,7 @@ class SimulationWorker(QObject):
     scenario_changed = pyqtSignal(str)
     data_source_changed = pyqtSignal(str, str)  # source_type, human_label
     source_status_changed = pyqtSignal(str)
+    source_metadata_changed = pyqtSignal(dict)
     live_summary_ready = pyqtSignal(dict)
     simulation_finished = pyqtSignal()
 
@@ -55,6 +67,7 @@ class SimulationWorker(QObject):
         self,
         sim_duration: float = 20.0,
         seed: int = 42,
+        default_source: str = "SIM_6DOF",
         parent: Optional[QObject] = None,
     ) -> None:
         super().__init__(parent)
@@ -96,11 +109,26 @@ class SimulationWorker(QObject):
         self.max_buffer_size: int = 150
         self.scenario_type: str = "EVASIVE"
         self.uav_motion_enabled: bool = True
+        self.custom_config_active: bool = False
 
         # Active state & Data Source
-        self.source_type: str = "SIM_6DOF"  # "SIM_6DOF", "REAL_DATASET", "PACKET_CSV", "LIVE_UDP", "LIVE_OPENSKY"
+        self.source_type: str = "SIM_6DOF"
         self.source_label: str = "6-DOF SİMÜLASYON [EVASIVE]"
         self.active_dataset_path: Optional[str] = None
+        self.active_source_meta: Dict[str, Any] = {
+            "source_type": "SIM_6DOF",
+            "collection": "sim",
+            "dataset_id": "EVASIVE",
+            "label": self.source_label,
+            "sensor_kind": "SIM_6DOF",
+            "citation": "6-DOF RK4 Kinematik + Sentetik CFAR",
+            "doi": "-",
+            "duration_s": self.sim_duration,
+            "packet_count": 0,
+            "live_detail": "",
+            "opensky_aircraft": [],
+            "udp_test_running": False,
+        }
         self.udp_port: int = 5005
 
         self.current_mode = "MODE_C"
@@ -117,22 +145,46 @@ class SimulationWorker(QObject):
 
         # Real-time online components
         self._online_engine: Optional[OnlineMultiModeFusionEngine] = None
-        self._online_streamer: Optional[RealTimeDatasetStreamer] = None
+        self._online_streamer: Optional[Any] = None
         self._udp_receiver: Optional[LiveUDPReceiver] = None
+        self._udp_pub_stop: Optional[threading.Event] = None
+        self._udp_pub_thread: Optional[threading.Thread] = None
         self._opensky_streamer: Optional[OpenSkyLiveStreamer] = None
+        self._last_opensky_ver: int = -1
         self._packet_csv_list: List[Tuple[SensorMeasurement, Optional[TargetState]]] = []
         self._packet_csv_idx: int = 0
         self._udp_initialized_origin: bool = False
         self._online_preview_anchor: Optional[Tuple[np.ndarray, np.ndarray]] = None
-
-        # Precompute SIM_6DOF default mode for immediate startup & scrubbing
-        self.recompute_all_modes()
 
         # Timer for 60 FPS playback / live stream polling (16 ms interval)
         self._timer_interval_ms = 16
         self._timer = QTimer(self)
         self._timer.setInterval(self._timer_interval_ms)
         self._timer.timeout.connect(self._on_timer_tick)
+
+        if str(default_source).upper() == "AUTO_REAL":
+            self._init_default_real_source()
+        else:
+            self.recompute_all_modes()
+
+    def _init_default_real_source(self) -> None:
+        """Selects best available real hardware dataset at GUI launch (no fake sim startup)."""
+        manifest = load_dataset_manifest()
+        preferred = None
+        for col in ("qdrone", "mmaud", "ntu_viral", "euroc"):
+            cands = [m for m in manifest if m.get("collection") == col]
+            if cands:
+                preferred = cands[0]
+                break
+        if preferred is not None:
+            path = os.path.join(REPO_ROOT, preferred["rel_path"])
+            src = "REAL_SENSOR" if str(preferred.get("sensor_kind", "")).startswith("REAL_HARDWARE") else "REAL_DATASET"
+            try:
+                self.set_data_source(src, dataset_path=path, emit_frame=False)
+                return
+            except Exception:
+                pass
+        self.recompute_all_modes()
 
     # -------------------------------------------------------------------------
     # Batch 6-DOF Precomputation (for timeline scrubbing in SIM_6DOF mode)
@@ -143,7 +195,7 @@ class SimulationWorker(QObject):
         if self.source_type == "SIM_6DOF":
             for mode in self.ALL_MODES:
                 self._compute_mode_data(mode)
-        elif self.source_type in ("REAL_DATASET", "PACKET_CSV") and self.active_dataset_path:
+        elif self.source_type in ("REAL_DATASET", "REAL_SENSOR", "PACKET_CSV") and self.active_dataset_path:
             self.set_data_source(self.source_type, dataset_path=self.active_dataset_path, emit_frame=False)
 
     def _compute_mode_data(self, mode: str) -> None:
@@ -356,11 +408,149 @@ class SimulationWorker(QObject):
         self._mode_raw_points[mode] = raw_points_list
 
     # -------------------------------------------------------------------------
-    # Data Source Switching (Real Datasets, Packet CSV, Live UDP, OpenSky ADS-B)
+    # Data Source Switching (MMAUD, Q-Drone, NTU VIRAL, EuRoC, UDP, OpenSky)
     # -------------------------------------------------------------------------
+
+    @property
+    def is_udp_test_running(self) -> bool:
+        return self._udp_pub_thread is not None and self._udp_pub_thread.is_alive()
+
+    def stop_udp_test_stream(self) -> None:
+        """Stops the built-in background UDP test streamer if active."""
+        if self._udp_pub_stop is not None:
+            self._udp_pub_stop.set()
+        if self._udp_pub_thread is not None and self._udp_pub_thread.is_alive():
+            self._udp_pub_thread.join(timeout=0.5)
+        self._udp_pub_stop = None
+        self._udp_pub_thread = None
+        if self.active_source_meta.get("udp_test_running"):
+            self.active_source_meta["udp_test_running"] = False
+            self.source_metadata_changed.emit(dict(self.active_source_meta))
+
+    def start_udp_test_stream(self, dataset_path: Optional[str] = None, speed: float = 1.0) -> bool:
+        """Streams a real academic dataset asynchronously to local UDP receiver port."""
+        self.stop_udp_test_stream()
+        target_path = dataset_path
+        if not target_path:
+            manifest = load_dataset_manifest()
+            if manifest:
+                target_path = os.path.join(REPO_ROOT, manifest[0]["rel_path"])
+        if not target_path:
+            return False
+
+        resolved = resolve_dataset_path(target_path)
+        stop_ev = threading.Event()
+        self._udp_pub_stop = stop_ev
+        udp_target_port = int(self.udp_port or 5005)
+
+        def _publish_loop() -> None:
+            import heapq
+            import json
+            import socket
+            with open(resolved, "r", encoding="utf-8", errors="ignore") as f:
+                hdr = next(csv.reader(f), [])
+            fmt = _detect_csv_format(hdr)
+            rng = np.random.default_rng(42)
+            events: List[tuple] = []
+            seq = 0
+            if fmt == "REAL_SENSOR_PACKETS":
+                ds = load_real_sensor_dataset(resolved, max_duration=None)
+                p_cfg = ds.recommended_filter_params()
+                bias_s = 0.0
+                for pkt in ds.packets:
+                    is_sec = (
+                        pkt.sensor_type in ("RADAR_AZEL", "CAMERA")
+                        if ds.is_radar_dataset
+                        else (pkt.sensor_type == "BARO" or pkt.sensor_id in ds.delayed_uwb_ids)
+                    )
+                    lat = p_cfg["secondary_latency_s"] if is_sec else p_cfg["primary_latency_s"]
+                    jit = p_cfg["secondary_jitter_s"] if is_sec else p_cfg["primary_jitter_s"]
+                    t_rx = pkt.t_capture + max(0.0, lat + float(rng.normal(0.0, jit)))
+                    m = SensorMeasurement(pkt.t_capture, pkt.sensor_type, pkt.z, pkt.R_cov, t_rx, pkt.anchor_pos)
+                    seq += 1
+                    heapq.heappush(events, (t_rx, seq, m, pkt.gt_state, pkt.anchor_pos))
+            else:
+                ds = load_dataset(resolved, max_duration=None)
+                p_cfg = ds.recommended_filter_params()
+                bias_s = float(p_cfg["cam_clock_bias_s"])
+                r_sen = RadarSensor(10.0, p_cfg["radar_sigma_m"], p_cfg["radar_latency_s"], p_cfg["radar_jitter_s"], 0.0, rng=rng)
+                c_sen = CameraSensor(30.0, p_cfg["cam_sigma_rad"], p_cfg["cam_sigma_rad"], p_cfg["cam_latency_s"], p_cfg["cam_jitter_s"], bias_s, rng=rng)
+                for sen, off in [(r_sen, 0.0), (c_sen, 0.0125)]:
+                    t = off
+                    while t <= ds.duration_s + 1e-9:
+                        gt = ds.get_state(t)
+                        uav_p = ds.get_uav_position(t)
+                        m = sen.measure(t, gt.position, uav_pos=uav_p)
+                        seq += 1
+                        heapq.heappush(events, (m.t_receive, seq, m, gt, uav_p))
+                        t += sen.period
+
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            wall0 = time.monotonic()
+            spd = max(0.25, float(speed))
+            try:
+                while events and not stop_ev.is_set():
+                    t_rx, _, m, gt, uav_p = heapq.heappop(events)
+                    wait_s = (wall0 + t_rx / spd) - time.monotonic()
+                    if wait_s > 0 and stop_ev.wait(wait_s):
+                        break
+                    payload = {
+                        "t_capture": float(m.t_capture),
+                        "t_receive": float(m.t_receive),
+                        "sensor_type": m.sensor_type,
+                        "z": [float(v) for v in m.z],
+                        "R_cov": m.R_cov.tolist(),
+                        "uav_pos": [float(v) for v in uav_p],
+                        "gt_pos": [float(v) for v in gt.position],
+                        "gt_vel": [float(v) for v in gt.velocity],
+                        "cam_clock_bias_s": bias_s,
+                    }
+                    sock.sendto(json.dumps(payload).encode("utf-8"), ("127.0.0.1", udp_target_port))
+            finally:
+                sock.close()
+
+        self._udp_pub_thread = threading.Thread(target=_publish_loop, name="GuiUdpTestStreamer", daemon=True)
+        self._udp_pub_thread.start()
+        self.active_source_meta["udp_test_running"] = True
+        self.active_source_meta["live_detail"] = f"Yerleşik Test Yayını: {os.path.basename(resolved)} -> :{udp_target_port}"
+        self.source_metadata_changed.emit(dict(self.active_source_meta))
+        return True
+
+    def get_opensky_aircraft(self) -> List[Dict[str, Any]]:
+        if self._opensky_streamer is not None:
+            return list(self._opensky_streamer.available_aircraft)
+        return []
+
+    def select_opensky_aircraft(self, icao24: str) -> None:
+        if self._opensky_streamer is not None and icao24:
+            self._opensky_streamer.select_aircraft(icao24)
+            self._emit_opensky_meta()
+
+    def refresh_opensky_aircraft(self) -> None:
+        if self._opensky_streamer is not None:
+            self._opensky_streamer.refresh_now()
+
+    def _emit_opensky_meta(self) -> None:
+        if self._opensky_streamer is None:
+            return
+        ac = self._opensky_streamer.active_aircraft_info or {}
+        if ac:
+            detail = (
+                f"{ac.get('callsign', '--')} ({ac.get('country', '')}) | "
+                f"{ac.get('lat', 0.0):.3f}°N, {ac.get('lon', 0.0):.3f}°E | "
+                f"İrtifa: {ac.get('alt_m', 0.0):.0f}m | Hız: {ac.get('speed_ms', 0.0):.0f}m/s | "
+                f"Son API: {self._opensky_streamer.last_update_str}"
+            )
+        else:
+            detail = self._opensky_streamer.status_message
+        self.active_source_meta["live_detail"] = detail
+        self.active_source_meta["opensky_aircraft"] = list(self._opensky_streamer.available_aircraft)
+        self.active_source_meta["active_icao24"] = ac.get("icao24", "")
+        self.source_metadata_changed.emit(dict(self.active_source_meta))
 
     def stop_live_sources(self) -> None:
         """Cleanly stops background UDP / OpenSky threads."""
+        self.stop_udp_test_stream()
         if self._udp_receiver is not None:
             self._udp_receiver.stop()
             self._udp_receiver = None
@@ -376,9 +566,10 @@ class SimulationWorker(QObject):
         emit_frame: bool = True,
     ) -> str:
         """
-        Switches active data source between offline 6-DOF simulation and live online sources.
-        Real datasets and network streams never precompute; measurements are processed
-        strictly packet-by-packet on arrival.
+        Switches active data source between real hardware streams, flight datasets,
+        network/ADS-B feeds, and optional 6-DOF simulation.
+        Real datasets and network streams never precompute; packets are processed
+        strictly online at arrival epoch t_receive.
         """
         self.pause()
         self.stop_live_sources()
@@ -391,37 +582,121 @@ class SimulationWorker(QObject):
 
         src = str(source_type).upper().strip()
 
+        if src in ("REAL_DATASET", "REAL_SENSOR", "PACKET_CSV"):
+            raw_target = dataset_path or os.path.join(REPO_ROOT, "datasets", "ntu_viral", "ntu_viral_eee_01.csv")
+            fpath = resolve_dataset_path(raw_target)
+            with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                headers = next(csv.reader(f), [])
+            fmt = _detect_csv_format(headers)
+            if fmt == "REAL_SENSOR_PACKETS":
+                src = "REAL_SENSOR"
+            elif fmt == "SENSOR_PACKETS":
+                src = "PACKET_CSV"
+            else:
+                src = "REAL_DATASET"
+        else:
+            fpath = ""
+
         if src == "SIM_6DOF":
             self.source_type = "SIM_6DOF"
             self.active_dataset_path = None
             self.sim_duration = self.default_sim_duration
             self.source_label = f"6-DOF SİMÜLASYON [{self.scenario_type}]"
             self._online_engine = None
+            self.active_source_meta = {
+                "source_type": "SIM_6DOF",
+                "collection": "sim",
+                "dataset_id": self.scenario_type,
+                "label": self.source_label,
+                "sensor_kind": "SIM_6DOF",
+                "citation": "6-DOF RK4 Kinematik + Sentetik CFAR",
+                "doi": "-",
+                "duration_s": self.sim_duration,
+                "packet_count": 0,
+                "live_detail": f"Manevra: {self.scenario_type} | RADAR {self.radar_freq_hz:.0f}Hz + EO/IR {self.cam_freq_hz:.0f}Hz",
+                "opensky_aircraft": [],
+                "udp_test_running": False,
+            }
             self.recompute_all_modes()
 
-        elif src == "REAL_DATASET":
-            fpath = dataset_path or os.path.join(REPO_ROOT, "datasets", "ntu_viral_eee_01.csv")
-            # Detect whether CSV is raw sensor packets or trajectory log
-            import csv
-            with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
-                headers = next(csv.reader(f), [])
-            fmt = _detect_csv_format(headers)
-            if fmt == "SENSOR_PACKETS":
-                return self.set_data_source("PACKET_CSV", dataset_path=fpath, emit_frame=emit_frame)
+        elif src == "REAL_SENSOR":
+            ds_pkt = load_real_sensor_dataset(fpath, max_duration=None, trim_static_prefix=True)
+            params = ds_pkt.recommended_filter_params()
+            self.source_type = "REAL_SENSOR"
+            self.active_dataset_path = os.path.abspath(fpath)
+            self.sim_duration = max(2.0, float(ds_pkt.duration_s))
+            self.source_label = ds_pkt.metadata.name
 
-            ds = load_dataset(fpath, max_duration=max(self.default_sim_duration, 25.0))
+            x0 = ds_pkt.get_state(0.0).to_vector() + params["initial_offset"]
+            q_eff = self.q_continuous if self.custom_config_active else params["q_continuous"]
+            buf_eff = (
+                max(self.max_buffer_size, 50)
+                if self.custom_config_active
+                else max(self.max_buffer_size, int(params.get("max_buffer_size", 300)))
+            )
+            prim_lat = self.radar_latency_s if self.custom_config_active else params["primary_latency_s"]
+            prim_jit = self.radar_jitter_s if self.custom_config_active else params["primary_jitter_s"]
+            sec_lat = self.cam_latency_s if self.custom_config_active else params["secondary_latency_s"]
+            sec_jit = self.cam_jitter_s if self.custom_config_active else params["secondary_jitter_s"]
+
+            self._online_engine = OnlineMultiModeFusionEngine(
+                initial_state=x0,
+                initial_covariance=params["P_init"],
+                process_noise_spectral_density=q_eff,
+                max_buffer_size=buf_eff,
+                sim_duration=self.sim_duration,
+                mahalanobis_gate=params.get("mahalanobis_gate"),
+            )
+            self._online_streamer = RealSensorPacketStreamer(
+                dataset=ds_pkt,
+                engine=self._online_engine,
+                duration_s=self.sim_duration,
+                primary_latency_s=prim_lat,
+                primary_jitter_s=prim_jit,
+                secondary_latency_s=sec_lat,
+                secondary_jitter_s=sec_jit,
+                seed=self.seed,
+            )
+            self._online_preview_anchor = (ds_pkt.get_state(0.0).position, ds_pkt.default_uav_pos)
+            kind = "REAL_HARDWARE_RADAR" if ds_pkt.is_radar_dataset else "REAL_HARDWARE_UWB_BARO"
+            col = "mmaud" if ds_pkt.is_radar_dataset else "qdrone"
+            self.active_source_meta = {
+                "source_type": "REAL_SENSOR",
+                "collection": col,
+                "dataset_id": ds_pkt.metadata.dataset_id,
+                "label": ds_pkt.metadata.name,
+                "sensor_kind": kind,
+                "citation": ds_pkt.metadata.citation,
+                "doi": ds_pkt.metadata.doi,
+                "duration_s": self.sim_duration,
+                "packet_count": ds_pkt.metadata.sample_count,
+                "live_detail": f"Gerçek Donanım Paketi: {ds_pkt.metadata.sample_count} ölçüm | {ds_pkt.duration_s:.1f}s Tam Uçuş",
+                "opensky_aircraft": [],
+                "udp_test_running": False,
+            }
+
+        elif src == "REAL_DATASET":
+            ds = load_dataset(fpath, max_duration=None)
             params = ds.recommended_filter_params()
             self.source_type = "REAL_DATASET"
             self.active_dataset_path = os.path.abspath(fpath)
             self.sim_duration = max(5.0, float(ds.duration_s))
-            self.source_label = f"GERÇEK VERİ [ANLIK]: {ds.metadata.name}"
+            self.source_label = ds.metadata.name
 
             x0 = ds.get_state(0.0).to_vector() + params["initial_offset"]
+            q_eff = self.q_continuous if self.custom_config_active else params["q_continuous"]
+            buf_eff = (
+                max(self.max_buffer_size, 50)
+                if self.custom_config_active
+                else max(self.max_buffer_size, int(params.get("max_buffer_size", 250)))
+            )
+            bias_eff = self.cam_clock_bias_s if self.custom_config_active else params["cam_clock_bias_s"]
+
             self._online_engine = OnlineMultiModeFusionEngine(
                 initial_state=x0,
                 initial_covariance=params["P_init"],
-                process_noise_spectral_density=params["q_continuous"],
-                max_buffer_size=max(self.max_buffer_size, int(params.get("max_buffer_size", 250))),
+                process_noise_spectral_density=q_eff,
+                max_buffer_size=buf_eff,
                 sim_duration=self.sim_duration,
             )
             self._online_streamer = RealTimeDatasetStreamer(
@@ -437,14 +712,28 @@ class SimulationWorker(QObject):
                 cam_sigma_rad=params["cam_sigma_rad"],
                 cam_latency_s=self.cam_latency_s,
                 cam_jitter_s=self.cam_jitter_s,
-                cam_clock_bias_s=params["cam_clock_bias_s"],
+                cam_clock_bias_s=bias_eff,
                 seed=self.seed,
                 enable_dsp=False,
             )
             self._online_preview_anchor = (ds.get_state(0.0).position, ds.get_uav_position(0.0))
+            col = "euroc" if "euroc" in ds.metadata.dataset_id else "ntu_viral"
+            self.active_source_meta = {
+                "source_type": "REAL_DATASET",
+                "collection": col,
+                "dataset_id": ds.metadata.dataset_id,
+                "label": ds.metadata.name,
+                "sensor_kind": "REAL_FLIGHT_TRAJECTORY",
+                "citation": ds.metadata.citation,
+                "doi": ds.metadata.doi,
+                "duration_s": self.sim_duration,
+                "packet_count": ds.metadata.sample_count,
+                "live_detail": f"Gerçek GT Yörünge ({ds.duration_s:.1f}s) -> Anlık Radar 10Hz + Kamera 30Hz Füzyon",
+                "opensky_aircraft": [],
+                "udp_test_running": False,
+            }
 
         elif src == "PACKET_CSV":
-            fpath = dataset_path or ""
             packets = load_sensor_packets_csv(fpath)
             self.source_type = "PACKET_CSV"
             self.active_dataset_path = os.path.abspath(fpath)
@@ -452,17 +741,31 @@ class SimulationWorker(QObject):
             self._packet_csv_idx = 0
             last_t = packets[-1][0].t_receive if packets else 20.0
             self.sim_duration = max(5.0, float(last_t))
-            self.source_label = f"SENSÖR CSV [ANLIK]: {os.path.basename(fpath)}"
+            self.source_label = f"SENSÖR CSV: {os.path.basename(fpath)}"
 
             first_meas, first_gt = packets[0] if packets else (None, None)
             if first_gt is not None:
                 x0 = first_gt.to_vector() + np.array([5.0, 0.0, -5.0, 0.0, 2.0, 0.0])
             else:
-                x0 = np.array([250.0, 0.0, -180.0, 0.0, -120.0, 0.0], dtype=np.float64)
+                x0 = np.array([65.0, 0.0, -45.0, 0.0, -25.0, 0.0], dtype=np.float64)
             P0 = np.diag([50.0**2, 10.0**2, 50.0**2, 10.0**2, 30.0**2, 5.0**2])
             self._online_engine = OnlineMultiModeFusionEngine(x0, P0, self.q_continuous, self.max_buffer_size, self.sim_duration)
-            uav_p = first_meas.uav_pos if (first_meas and first_meas.uav_pos is not None) else np.array([0.0, 0.0, -10.0])
+            uav_p = first_meas.uav_pos if (first_meas and first_meas.uav_pos is not None) else np.array([0.0, 0.0, -2.0])
             self._online_preview_anchor = (x0[[0, 2, 4]], uav_p)
+            self.active_source_meta = {
+                "source_type": "PACKET_CSV",
+                "collection": "csv",
+                "dataset_id": os.path.basename(fpath),
+                "label": self.source_label,
+                "sensor_kind": "PACKET_CSV",
+                "citation": "Kullanıcı Sensör Paketi CSV",
+                "doi": "-",
+                "duration_s": self.sim_duration,
+                "packet_count": len(packets),
+                "live_detail": f"Dış Paket CSV: {len(packets)} paket | {self.sim_duration:.1f}s",
+                "opensky_aircraft": [],
+                "udp_test_running": False,
+            }
 
         elif src == "LIVE_UDP":
             self.source_type = "LIVE_UDP"
@@ -471,27 +774,57 @@ class SimulationWorker(QObject):
             self._udp_receiver = LiveUDPReceiver(host="127.0.0.1", port=int(udp_port))
             self.udp_port = self._udp_receiver.port
             self.source_label = f"CANLI UDP [PORT :{self.udp_port}]"
-            x0 = np.array([250.0, 0.0, -180.0, 0.0, -120.0, 0.0], dtype=np.float64)
+            x0 = np.array([65.0, 0.0, -45.0, 0.0, -25.0, 0.0], dtype=np.float64)
             P0 = np.diag([150.0**2, 20.0**2, 150.0**2, 20.0**2, 100.0**2, 15.0**2])
             self._online_engine = OnlineMultiModeFusionEngine(x0, P0, max(self.q_continuous, 2.5), self.max_buffer_size, self.sim_duration)
-            self._online_preview_anchor = (x0[[0, 2, 4]], np.array([0.0, 0.0, -10.0], dtype=np.float64))
+            self._online_preview_anchor = (x0[[0, 2, 4]], np.array([0.0, 0.0, -2.0], dtype=np.float64))
+            self.active_source_meta = {
+                "source_type": "LIVE_UDP",
+                "collection": "udp",
+                "dataset_id": f"udp_{self.udp_port}",
+                "label": self.source_label,
+                "sensor_kind": "LIVE_UDP",
+                "citation": f"Gerçek Zamanlı UDP JSON Dinleyici (127.0.0.1:{self.udp_port})",
+                "doi": "-",
+                "duration_s": 120.0,
+                "packet_count": 0,
+                "live_detail": f"Port :{self.udp_port} dinleniyor — [ TEST YAYINI BAŞLAT ] ile paket gönderebilirsiniz",
+                "opensky_aircraft": [],
+                "udp_test_running": False,
+            }
 
         elif src == "LIVE_OPENSKY":
             self.source_type = "LIVE_OPENSKY"
             self.active_dataset_path = None
             self.sim_duration = 120.0
+            self._last_opensky_ver = -1
             self.source_label = "CANLI OPENSKY ADS-B [GERÇEK UÇAK]"
             x0 = np.array([1200.0, 50.0, 1200.0, 50.0, -1200.0, 0.0], dtype=np.float64)
             P0 = np.diag([150.0**2, 25.0**2, 150.0**2, 25.0**2, 100.0**2, 15.0**2])
             self._online_engine = OnlineMultiModeFusionEngine(x0, P0, 3.0, self.max_buffer_size, self.sim_duration)
             self._opensky_streamer = OpenSkyLiveStreamer(self._online_engine)
             self._online_preview_anchor = (x0[[0, 2, 4]], np.array([0.0, 0.0, -10.0], dtype=np.float64))
+            self.active_source_meta = {
+                "source_type": "LIVE_OPENSKY",
+                "collection": "opensky",
+                "dataset_id": "opensky_adsb",
+                "label": self.source_label,
+                "sensor_kind": "LIVE_OPENSKY",
+                "citation": "OpenSky Network Canlı ADS-B REST API (Türkiye Hava Sahası)",
+                "doi": "-",
+                "duration_s": 120.0,
+                "packet_count": 0,
+                "live_detail": "OpenSky Network API'ye bağlanılıyor...",
+                "opensky_aircraft": [],
+                "udp_test_running": False,
+            }
 
         else:
             raise ValueError(f"Bilinmeyen veri kaynağı: '{source_type}'")
 
         self.data_source_changed.emit(self.source_type, self.source_label)
-        self.source_status_changed.emit(f"VERİ KAYNAĞI AKTİF: {self.source_label}")
+        self.source_status_changed.emit(f"AKTİF KAYNAK: {self.source_label}")
+        self.source_metadata_changed.emit(dict(self.active_source_meta))
         if emit_frame:
             self._emit_current_frame()
         return self.source_label
@@ -501,6 +834,10 @@ class SimulationWorker(QObject):
         if self._online_engine is not None:
             summary = self._online_engine.get_live_metrics_summary()
             summary["dataset_label"] = self.source_label
+            summary["duration_s"] = self.current_time
+            summary["packet_count"] = self._online_engine.total_processed("MODE_C")
+            summary["citation"] = self.active_source_meta.get("citation", "-")
+            summary["sensor_kind"] = self.active_source_meta.get("sensor_kind", self.source_type)
             return summary
         return {}
 
@@ -542,9 +879,9 @@ class SimulationWorker(QObject):
         target = max(0.0, min(self.sim_duration, float(target_time)))
         if self.source_type == "SIM_6DOF":
             self.current_time = target
-        elif self.source_type == "REAL_DATASET" and self._online_streamer is not None:
+        elif self.source_type in ("REAL_DATASET", "REAL_SENSOR") and self._online_streamer is not None:
             if target < self.current_time - 1e-6:
-                self.set_data_source("REAL_DATASET", dataset_path=self.active_dataset_path, emit_frame=False)
+                self.set_data_source(self.source_type, dataset_path=self.active_dataset_path, emit_frame=False)
             self.current_time = target
             if target > 0.0:
                 self._online_streamer.step_to(self.current_time)
@@ -575,8 +912,11 @@ class SimulationWorker(QObject):
             self.uav_motion_enabled = bool(uav_dynamic)
         if changed and self.source_type == "SIM_6DOF":
             self.source_label = f"6-DOF SİMÜLASYON [{self.scenario_type}]"
+            self.active_source_meta["dataset_id"] = self.scenario_type
+            self.active_source_meta["label"] = self.source_label
             self.recompute_all_modes()
             self.scenario_changed.emit(self.scenario_type)
+            self.source_metadata_changed.emit(dict(self.active_source_meta))
             self._emit_current_frame()
 
     # -------------------------------------------------------------------------
@@ -598,7 +938,7 @@ class SimulationWorker(QObject):
                 return
             self._emit_current_frame()
 
-        elif self.source_type == "REAL_DATASET" and self._online_streamer is not None:
+        elif self.source_type in ("REAL_DATASET", "REAL_SENSOR") and self._online_streamer is not None:
             self.current_time = min(self.sim_duration, self.current_time + sim_dt)
             self._online_streamer.step_to(self.current_time, drain_all_remaining=(self.current_time >= self.sim_duration))
             self._emit_current_frame()
@@ -633,15 +973,15 @@ class SimulationWorker(QObject):
             for meas, gt, cam_bias in packets:
                 if not self._udp_initialized_origin and gt is not None:
                     self._online_engine.reset(
-                        initial_state=gt.to_vector() + np.array([5.0, -0.5, -5.0, 0.5, 2.0, 0.2]),
-                        initial_covariance=np.diag([30.0**2, 8.0**2, 30.0**2, 8.0**2, 20.0**2, 5.0**2]),
-                        process_noise_spectral_density=max(self.q_continuous, 2.5),
-                        max_buffer_size=self.max_buffer_size,
+                        initial_state=gt.to_vector() + np.array([2.5, -0.5, -2.5, 0.5, 1.0, 0.2]),
+                        initial_covariance=np.diag([15.0**2, 5.0**2, 15.0**2, 5.0**2, 10.0**2, 3.0**2]),
+                        process_noise_spectral_density=max(self.q_continuous, 2.0),
+                        max_buffer_size=max(self.max_buffer_size, 250),
                         sim_duration=self.sim_duration,
                         initial_timestamp=max(0.0, meas.t_capture - 0.05),
                     )
                     self._udp_initialized_origin = True
-                uav_p = meas.uav_pos if meas.uav_pos is not None else np.array([0.0, 0.0, -10.0])
+                uav_p = meas.uav_pos if meas.uav_pos is not None else np.array([0.0, 0.0, -2.0])
                 self._online_engine.process_delayed_packet(
                     event=meas,
                     uav_pos=uav_p,
@@ -651,13 +991,21 @@ class SimulationWorker(QObject):
                 )
                 self.current_time = max(self.current_time, meas.t_receive)
             if packets:
-                self.source_status_changed.emit(f"CANLI UDP :{self.udp_port} // İşlenen Paket: {self._online_engine.total_processed('MODE_C')}")
+                n_pkt = self._online_engine.total_processed("MODE_C")
+                msg = f"CANLI UDP :{self.udp_port} // İşlenen Paket: {n_pkt}"
+                self.source_status_changed.emit(msg)
+                self.active_source_meta["packet_count"] = n_pkt
+                self.active_source_meta["live_detail"] = msg
+                self.source_metadata_changed.emit(dict(self.active_source_meta))
             self._emit_current_frame()
 
         elif self.source_type == "LIVE_OPENSKY" and self._opensky_streamer is not None and self._online_engine is not None:
             self.current_time += sim_dt
             self._opensky_streamer.step(sim_dt)
             self.source_status_changed.emit(self._opensky_streamer.status_message)
+            if self._opensky_streamer.aircraft_list_version != self._last_opensky_ver:
+                self._last_opensky_ver = self._opensky_streamer.aircraft_list_version
+                self._emit_opensky_meta()
             self._emit_current_frame()
 
     def _emit_current_frame(self) -> None:

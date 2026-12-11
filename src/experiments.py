@@ -23,21 +23,40 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-from src.dataset_loader import load_dataset, RealTrajectoryDataset
+from src.dataset_loader import (
+    _detect_csv_format,
+    load_dataset,
+    load_dataset_manifest,
+    load_real_sensor_dataset,
+    resolve_dataset_path,
+    RealSensorPacketDataset,
+    RealTrajectoryDataset,
+)
 from src.dynamics import TargetState, UAVFlightTrajectory, create_trajectory
-from src.live_engine import OnlineMultiModeFusionEngine, RealTimeDatasetStreamer
+from src.live_engine import (
+    OnlineMultiModeFusionEngine,
+    RealSensorPacketStreamer,
+    RealTimeDatasetStreamer,
+)
+
+
+def _normalize_duration(duration: Optional[float]) -> Optional[float]:
+    if duration is None or float(duration) <= 0.0:
+        return None
+    return float(duration)
 
 
 def _build_source_components(
     dataset_source: str,
-    duration: float,
+    duration: Optional[float],
 ) -> Tuple[str, Any, Any, Dict[str, Any]]:
     """
-    Resolves dataset_source ('ntu_viral_eee_01', CSV path, or 'CV'/'CT'/'EVASIVE')
-    into (label, trajectory, uav_position_fn, recommended_params).
+    Resolves dataset_source (dataset ID, CSV path, or 'CV'/'CT'/'EVASIVE')
+    into (label, dataset_or_trajectory, uav_position_fn, recommended_params).
     """
     src_str = str(dataset_source).strip()
     upper = src_str.upper()
+    dur_limit = _normalize_duration(duration)
 
     if upper in ("CV", "CT", "EVASIVE"):
         true_init = TargetState(x=1200.0, vx=35.0, y=-800.0, vy=25.0, z=-500.0, vz=-4.0)
@@ -63,39 +82,48 @@ def _build_source_components(
         }
         return f"6-DOF {upper} Manevra", traj, uav_traj.get_position, params
 
-    if os.path.isfile(src_str):
-        csv_path = src_str
-    else:
-        candidate = os.path.join(REPO_ROOT, "datasets", src_str if src_str.endswith(".csv") else f"{src_str}.csv")
-        if not os.path.isfile(candidate):
-            raise FileNotFoundError(f"Veri seti kaynağı bulunamadı: '{dataset_source}'")
-        csv_path = candidate
+    csv_path = resolve_dataset_path(src_str)
+    with open(csv_path, "r", encoding="utf-8", errors="ignore") as f:
+        headers = next(csv.reader(f), [])
+    fmt = _detect_csv_format(headers)
 
-    ds: RealTrajectoryDataset = load_dataset(csv_path, max_duration=duration)
-    params = ds.recommended_filter_params()
-    return ds.metadata.name, ds, ds.get_uav_position, params
+    if fmt == "REAL_SENSOR_PACKETS":
+        ds_pkt: RealSensorPacketDataset = load_real_sensor_dataset(csv_path, max_duration=dur_limit)
+        return ds_pkt.metadata.name, ds_pkt, ds_pkt.get_uav_position, ds_pkt.recommended_filter_params()
+
+    ds: RealTrajectoryDataset = load_dataset(csv_path, max_duration=dur_limit)
+    return ds.metadata.name, ds, ds.get_uav_position, ds.recommended_filter_params()
 
 
 def run_dataset_benchmark(
     dataset_source: str = "ntu_viral_eee_01",
-    duration: float = 20.0,
+    duration: Optional[float] = 20.0,
     seed: int = 42,
     radar_latency_ms: float = 8.0,
-    cam_latency_ms: float = 40.0,
+    cam_latency_ms: Optional[float] = None,
     cam_bias_ms: Optional[float] = None,
     save_fig_path: Optional[str] = "results/real_dataset_benchmark.png",
     show_plot: bool = False,
 ) -> Dict[str, Any]:
     """
-    Runs all 5 EKF fusion modes (Modes A-E) online over a real UAV dataset or 6-DOF scenario.
+    Runs all 5 EKF fusion modes (Modes A-E) online over a real hardware UAV dataset,
+    real trajectory dataset, or 6-DOF scenario. Pass duration=None or <=0 for full flight.
     """
     label, traj, uav_fn, params = _build_source_components(dataset_source, duration=duration)
-    eff_duration = min(float(duration), float(getattr(traj, "duration_s", duration)))
+    dur_limit = _normalize_duration(duration)
+    traj_dur = float(getattr(traj, "duration_s", dur_limit or 20.0))
+    eff_duration = min(dur_limit, traj_dur) if dur_limit is not None else traj_dur
+
     x_init = traj.get_state(0.0).to_vector() + params["initial_offset"]
     eff_cam_bias_s = (
         float(cam_bias_ms) / 1000.0
         if cam_bias_ms is not None
         else float(params.get("cam_clock_bias_s", 0.0))
+    )
+    eff_sec_latency_s = (
+        float(cam_latency_ms) / 1000.0
+        if cam_latency_ms is not None
+        else float(params.get("secondary_latency_s", params.get("cam_latency_s", 0.040)))
     )
 
     engine = OnlineMultiModeFusionEngine(
@@ -104,24 +132,38 @@ def run_dataset_benchmark(
         process_noise_spectral_density=params["q_continuous"],
         max_buffer_size=max(250, int(params.get("max_buffer_size", 250))),
         sim_duration=eff_duration,
+        mahalanobis_gate=params.get("mahalanobis_gate"),
     )
-    streamer = RealTimeDatasetStreamer(
-        trajectory=traj,
-        uav_position_fn=uav_fn,
-        duration_s=eff_duration,
-        engine=engine,
-        radar_freq_hz=10.0,
-        radar_sigma_m=params["radar_sigma_m"],
-        radar_latency_s=float(radar_latency_ms) / 1000.0,
-        radar_jitter_s=params["radar_jitter_s"],
-        cam_freq_hz=30.0,
-        cam_sigma_rad=params["cam_sigma_rad"],
-        cam_latency_s=float(cam_latency_ms) / 1000.0,
-        cam_jitter_s=params["cam_jitter_s"],
-        cam_clock_bias_s=eff_cam_bias_s,
-        seed=seed,
-        enable_dsp=False,
-    )
+
+    if isinstance(traj, RealSensorPacketDataset):
+        streamer: Any = RealSensorPacketStreamer(
+            dataset=traj,
+            engine=engine,
+            duration_s=eff_duration,
+            primary_latency_s=float(radar_latency_ms) / 1000.0,
+            primary_jitter_s=float(params.get("primary_jitter_s", 0.002)),
+            secondary_latency_s=eff_sec_latency_s,
+            secondary_jitter_s=float(params.get("secondary_jitter_s", 0.006)),
+            seed=seed,
+        )
+    else:
+        streamer = RealTimeDatasetStreamer(
+            trajectory=traj,
+            uav_position_fn=uav_fn,
+            duration_s=eff_duration,
+            engine=engine,
+            radar_freq_hz=10.0,
+            radar_sigma_m=params["radar_sigma_m"],
+            radar_latency_s=float(radar_latency_ms) / 1000.0,
+            radar_jitter_s=params["radar_jitter_s"],
+            cam_freq_hz=30.0,
+            cam_sigma_rad=params["cam_sigma_rad"],
+            cam_latency_s=eff_sec_latency_s,
+            cam_jitter_s=params["cam_jitter_s"],
+            cam_clock_bias_s=eff_cam_bias_s,
+            seed=seed,
+            enable_dsp=False,
+        )
 
     # Advance online clock in realistic 20 ms ticks until stream finishes
     t_cursor = 0.0
@@ -130,9 +172,14 @@ def run_dataset_benchmark(
         streamer.step_to(t_cursor, drain_all_remaining=False)
     streamer.step_to(eff_duration + 0.5, drain_all_remaining=True)
 
+    meta = getattr(traj, "metadata", None)
     summary = engine.get_live_metrics_summary()
     summary["dataset_label"] = label
     summary["duration_s"] = eff_duration
+    summary["packet_count"] = engine.total_processed("MODE_C")
+    summary["citation"] = getattr(meta, "citation", "6-DOF RK4 Kinematik Simülasyon")
+    summary["doi"] = getattr(meta, "doi", "-")
+    summary["sensor_kind"] = getattr(meta, "format_type", "SIM_6DOF")
 
     if save_fig_path:
         _plot_benchmark_comparison(summary, label, save_fig_path, show_plot=show_plot)
@@ -231,10 +278,10 @@ def _plot_benchmark_comparison(
 def run_monte_carlo(
     dataset_source: str = "ntu_viral_eee_01",
     num_runs: int = 20,
-    duration: float = 20.0,
+    duration: Optional[float] = 20.0,
     base_seed: int = 42,
     radar_latency_ms: float = 8.0,
-    cam_latency_ms: float = 40.0,
+    cam_latency_ms: Optional[float] = None,
     cam_bias_ms: Optional[float] = None,
     save_csv_path: Optional[str] = "results/monte_carlo_summary.csv",
     save_latex_path: Optional[str] = "results/monte_carlo_table.tex",
@@ -360,7 +407,7 @@ def run_latency_sweep(
     dataset_source: str = "ntu_viral_eee_01",
     latencies_ms: Sequence[float] = (20.0, 50.0, 100.0, 150.0, 250.0),
     num_runs_per_level: int = 5,
-    duration: float = 20.0,
+    duration: Optional[float] = 20.0,
     base_seed: int = 42,
     save_fig_path: Optional[str] = "results/latency_stress_sweep.png",
     save_csv_path: Optional[str] = "results/latency_stress_sweep.csv",
@@ -456,29 +503,184 @@ def run_latency_sweep(
     }
 
 
+def run_collection_benchmark(
+    collection: str = "mmaud",
+    duration: Optional[float] = 45.0,
+    seed: int = 42,
+    radar_latency_ms: float = 8.0,
+    cam_latency_ms: Optional[float] = None,
+    save_csv_path: Optional[str] = None,
+    save_latex_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Runs 5-mode online benchmarks across every flight in a dataset collection
+    ('mmaud', 'qdrone', 'ntu_viral', or 'euroc') and exports per-flight + aggregate CSV & LaTeX tables.
+    """
+    col_key = str(collection).strip().lower()
+    manifest = load_dataset_manifest()
+    entries = [e for e in manifest if str(e.get("collection", "")).lower() == col_key]
+    if not entries:
+        raise ValueError(f"Koleksiyonda uçuş bulunamadı: '{collection}'")
+
+    flight_rows: List[Dict[str, Any]] = []
+    mode_keys = ["mode_a", "mode_b", "mode_c", "mode_d", "mode_e"]
+    agg_keys = [
+        "ss_pos_rmse", "ss_pos_mae", "ss_ospa", "ss_vel_rmse",
+        "ss_nees", "track_continuity_pct", "idf1_score", "exec_us_per_pkt",
+    ]
+    agg_acc: Dict[str, Dict[str, List[float]]] = {mk: {k: [] for k in agg_keys} for mk in mode_keys}
+    col_label = entries[0].get("collection_label", col_key.upper())
+
+    for entry in entries:
+        ds_id = entry["dataset_id"]
+        res = run_dataset_benchmark(
+            dataset_source=ds_id,
+            duration=duration,
+            seed=seed,
+            radar_latency_ms=radar_latency_ms,
+            cam_latency_ms=cam_latency_ms,
+            save_fig_path=None,
+            show_plot=False,
+        )
+        for mk in mode_keys:
+            if mk in res:
+                for k in agg_keys:
+                    agg_acc[mk][k].append(float(res[mk][k]))
+
+        flight_rows.append({
+            "dataset_id": ds_id,
+            "name": res["dataset_label"],
+            "duration_s": float(res["duration_s"]),
+            "packets": int(res.get("packet_count", 0)),
+            "oosm_count": int(res.get("oosm_count", 0)),
+            "mode_a_rmse": float(res["mode_a"]["ss_pos_rmse"]),
+            "mode_b_rmse": float(res["mode_b"]["ss_pos_rmse"]),
+            "mode_c_rmse": float(res["mode_c"]["ss_pos_rmse"]),
+            "mode_d_rmse": float(res["mode_d"]["ss_pos_rmse"]),
+            "mode_e_rmse": float(res["mode_e"]["ss_pos_rmse"]),
+            "mode_b_ospa": float(res["mode_b"]["ss_ospa"]),
+            "mode_c_ospa": float(res["mode_c"]["ss_ospa"]),
+            "mode_b_idf1": float(res["mode_b"]["idf1_score"]),
+            "mode_c_idf1": float(res["mode_c"]["idf1_score"]),
+            "imp_c_pct": float(res.get("pos_improvement_vs_naive", 0.0)),
+            "imp_d_pct": float(res.get("pos_improvement_d_vs_naive", 0.0)),
+        })
+
+    stats: Dict[str, Dict[str, Tuple[float, float]]] = {}
+    for mk in mode_keys:
+        stats[mk] = {}
+        for k in agg_keys:
+            arr = np.asarray(agg_acc[mk][k], dtype=np.float64)
+            stats[mk][k] = (float(np.mean(arr)), float(np.std(arr))) if len(arr) else (0.0, 0.0)
+
+    b_mean = max(1e-9, stats["mode_b"]["ss_pos_rmse"][0])
+    imp_c_all = (1.0 - stats["mode_c"]["ss_pos_rmse"][0] / b_mean) * 100.0
+    imp_d_all = (1.0 - stats["mode_d"]["ss_pos_rmse"][0] / b_mean) * 100.0
+    imp_e_all = (1.0 - stats["mode_e"]["ss_pos_rmse"][0] / b_mean) * 100.0
+
+    csv_out = save_csv_path or f"results/collection_{col_key}_benchmark.csv"
+    tex_out = save_latex_path or f"results/collection_{col_key}_table.tex"
+
+    os.makedirs(os.path.dirname(csv_out) or ".", exist_ok=True)
+    with open(csv_out, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow([
+            "dataset_id", "duration_s", "packets", "oosm_count",
+            "mode_a_rmse_m", "mode_b_rmse_m", "mode_c_rmse_m", "mode_d_rmse_m", "mode_e_rmse_m",
+            "mode_b_ospa_m", "mode_c_ospa_m", "mode_b_idf1", "mode_c_idf1", "imp_c_pct",
+        ])
+        for fr in flight_rows:
+            w.writerow([
+                fr["dataset_id"], f"{fr['duration_s']:.2f}", fr["packets"], fr["oosm_count"],
+                f"{fr['mode_a_rmse']:.4f}", f"{fr['mode_b_rmse']:.4f}", f"{fr['mode_c_rmse']:.4f}",
+                f"{fr['mode_d_rmse']:.4f}", f"{fr['mode_e_rmse']:.4f}",
+                f"{fr['mode_b_ospa']:.4f}", f"{fr['mode_c_ospa']:.4f}",
+                f"{fr['mode_b_idf1']:.4f}", f"{fr['mode_c_idf1']:.4f}", f"{fr['imp_c_pct']:.2f}",
+            ])
+
+    os.makedirs(os.path.dirname(tex_out) or ".", exist_ok=True)
+    lines = [
+        f"% Multi-Flight Collection Benchmark Summary: {col_key} (N={len(flight_rows)} flights)",
+        "\\begin{table}[htbp]",
+        "\\centering",
+        f"\\caption{{Multi-Flight Benchmark Summary ({col_key.upper()}, $N={len(flight_rows)}$ Flights)}}",
+        "\\begin{tabular}{lccccc}",
+        "\\toprule",
+        "Flight ID & Mod A (m) & Mod B Naive (m) & Mod C Rollback (m) & Mod D Mod-EKF (m) & Impr. (\\%) \\\\",
+        "\\midrule",
+    ]
+    for fr in flight_rows:
+        fid_tex = fr["dataset_id"].replace("_", "\\_")
+        lines.append(
+            f"{fid_tex} & {fr['mode_a_rmse']:.3f} & {fr['mode_b_rmse']:.3f} & "
+            f"{fr['mode_c_rmse']:.3f} & {fr['mode_d_rmse']:.3f} & {fr['imp_c_pct']:+.1f}\\% \\\\"
+        )
+    lines.extend([
+        "\\midrule",
+        f"Collection Mean $\\pm$ Std & ${stats['mode_a']['ss_pos_rmse'][0]:.3f}\\pm{stats['mode_a']['ss_pos_rmse'][1]:.3f}$ & "
+        f"${stats['mode_b']['ss_pos_rmse'][0]:.3f}\\pm{stats['mode_b']['ss_pos_rmse'][1]:.3f}$ & "
+        f"${stats['mode_c']['ss_pos_rmse'][0]:.3f}\\pm{stats['mode_c']['ss_pos_rmse'][1]:.3f}$ & "
+        f"${stats['mode_d']['ss_pos_rmse'][0]:.3f}\\pm{stats['mode_d']['ss_pos_rmse'][1]:.3f}$ & "
+        f"{imp_c_all:+.1f}\\% \\\\",
+        "\\bottomrule",
+        "\\end{tabular}",
+        "\\end{table}",
+    ])
+    with open(tex_out, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+    return {
+        "collection": col_key,
+        "collection_label": col_label,
+        "num_flights": len(flight_rows),
+        "flights": flight_rows,
+        "stats": stats,
+        "pos_improvement_vs_naive": imp_c_all,
+        "pos_improvement_d_vs_naive": imp_d_all,
+        "pos_improvement_e_vs_naive": imp_e_all,
+        "csv_path": csv_out,
+        "latex_path": tex_out,
+    }
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run Real-Dataset Benchmark, Monte Carlo & Latency Sweep")
+    parser = argparse.ArgumentParser(description="Run Real-Dataset Benchmark, Collection Eval, Monte Carlo & Latency Sweep")
     parser.add_argument("--dataset", default="ntu_viral_eee_01", help="Dataset ID, CSV path, or CV/CT/EVASIVE")
+    parser.add_argument("--collection", default=None, choices=["mmaud", "qdrone", "ntu_viral", "euroc"],
+                        help="Run across all flights in a dataset collection")
     parser.add_argument("--mode", choices=["benchmark", "montecarlo", "sweep", "all"], default="all")
-    parser.add_argument("--duration", type=float, default=20.0)
+    parser.add_argument("--duration", type=float, default=20.0, help="Duration in seconds (<=0 for full flight)")
     parser.add_argument("--mc-runs", type=int, default=20)
     args = parser.parse_args()
 
+    eff_dur = None if args.duration <= 0.0 else args.duration
+
+    if args.collection:
+        col_res = run_collection_benchmark(args.collection, duration=eff_dur)
+        s = col_res["stats"]
+        print(
+            f"[COLLECTION {col_res['collection'].upper()} | N={col_res['num_flights']} flights] "
+            f"Mod B={s['mode_b']['ss_pos_rmse'][0]:.3f}m | "
+            f"Mod C={s['mode_c']['ss_pos_rmse'][0]:.3f}m (+%{col_res['pos_improvement_vs_naive']:.1f}) | "
+            f"Mod D={s['mode_d']['ss_pos_rmse'][0]:.3f}m -> {col_res['csv_path']}"
+        )
+        return
+
     if args.mode in ("benchmark", "all"):
-        res = run_dataset_benchmark(args.dataset, duration=args.duration, save_fig_path="results/real_dataset_benchmark.png")
-        print(f"[BENCHMARK] {res['dataset_label']} | Mod B={res['mode_b']['ss_pos_rmse']:.3f}m, "
+        res = run_dataset_benchmark(args.dataset, duration=eff_dur, save_fig_path="results/real_dataset_benchmark.png")
+        print(f"[BENCHMARK] {res['dataset_label']} ({res['packet_count']} pkt) | Mod B={res['mode_b']['ss_pos_rmse']:.3f}m, "
               f"Mod C={res['mode_c']['ss_pos_rmse']:.3f}m (+%{res['pos_improvement_vs_naive']:.1f}), "
               f"Mod D={res['mode_d']['ss_pos_rmse']:.3f}m, Mod E={res['mode_e']['ss_pos_rmse']:.3f}m")
 
     if args.mode in ("montecarlo", "all"):
-        mc = run_monte_carlo(args.dataset, num_runs=args.mc_runs, duration=args.duration)
+        mc = run_monte_carlo(args.dataset, num_runs=args.mc_runs, duration=eff_dur)
         s = mc["stats"]
         print(f"[MONTE CARLO N={mc['num_runs']}] Mod B={s['mode_b']['ss_pos_rmse'][0]:.3f}+-{s['mode_b']['ss_pos_rmse'][1]:.3f}m | "
               f"Mod C={s['mode_c']['ss_pos_rmse'][0]:.3f}+-{s['mode_c']['ss_pos_rmse'][1]:.3f}m | "
               f"Mod D={s['mode_d']['ss_pos_rmse'][0]:.3f}+-{s['mode_d']['ss_pos_rmse'][1]:.3f}m")
 
     if args.mode in ("sweep", "all"):
-        sw = run_latency_sweep(args.dataset, duration=args.duration)
+        sw = run_latency_sweep(args.dataset, duration=eff_dur)
         print(f"[LATENCY SWEEP] 20ms->250ms Mod B RMSE: {sw['curves']['mode_b']['ss_pos_rmse'][0]:.2f}m -> {sw['curves']['mode_b']['ss_pos_rmse'][-1]:.2f}m | "
               f"Mod C RMSE: {sw['curves']['mode_c']['ss_pos_rmse'][0]:.2f}m -> {sw['curves']['mode_c']['ss_pos_rmse'][-1]:.2f}m")
 

@@ -130,8 +130,10 @@ class OnlineMultiModeFusionEngine:
         max_buffer_size: int = 150,
         sim_duration: float = 20.0,
         initial_timestamp: float = 0.0,
+        mahalanobis_gate: Optional[float] = None,
     ) -> None:
         self.sim_duration = max(1e-3, float(sim_duration))
+        self.mahalanobis_gate: Optional[float] = mahalanobis_gate
         self._modes: Dict[str, _ModeState] = {}
         self.reset(
             initial_state=initial_state,
@@ -140,6 +142,7 @@ class OnlineMultiModeFusionEngine:
             max_buffer_size=max_buffer_size,
             sim_duration=sim_duration,
             initial_timestamp=initial_timestamp,
+            mahalanobis_gate=mahalanobis_gate,
         )
 
     def reset(
@@ -150,9 +153,12 @@ class OnlineMultiModeFusionEngine:
         max_buffer_size: int = 150,
         sim_duration: float = 20.0,
         initial_timestamp: float = 0.0,
+        mahalanobis_gate: Optional[float] = None,
     ) -> None:
         """Resets all 5 EKF filters and accumulated telemetry."""
         self.sim_duration = max(1e-3, float(sim_duration))
+        if mahalanobis_gate is not None:
+            self.mahalanobis_gate = float(mahalanobis_gate)
         x0 = np.asarray(initial_state, dtype=np.float64).flatten()
         P0 = np.asarray(initial_covariance, dtype=np.float64)
         q_c = float(process_noise_spectral_density)
@@ -175,6 +181,7 @@ class OnlineMultiModeFusionEngine:
                 enable_oosm_buffer=enable_buf,
                 max_buffer_size=max_buffer_size,
                 oosm_strategy=strategy,
+                mahalanobis_gate=self.mahalanobis_gate,
             )
             self._modes[mode] = _ModeState(ekf=ekf)
 
@@ -201,6 +208,7 @@ class OnlineMultiModeFusionEngine:
         gt_at_cap: Optional[TargetState],
         gt_at_eval: Optional[TargetState],
         cam_clock_bias_s: float = 0.0,
+        display_station_pos: Optional[np.ndarray] = None,
     ) -> SimulationFrame:
         ms = self._modes[mode]
         ekf = ms.ekf
@@ -210,6 +218,7 @@ class OnlineMultiModeFusionEngine:
 
         bias_offset = cam_clock_bias_s if (event.sensor_type == "CAMERA" and mode != "MODE_A") else 0.0
         t_phys = max(0.0, event.t_capture - bias_offset)
+        station_pos = np.asarray(display_station_pos, dtype=np.float64) if display_station_pos is not None else uav_pos
 
         if gt_at_cap is not None:
             rel_cap = gt_at_cap.position - uav_pos
@@ -218,17 +227,29 @@ class OnlineMultiModeFusionEngine:
             rel_cap = None
             true_r_cap = None
 
-        if event.sensor_type == "RADAR":
+        stype = event.sensor_type.upper().strip()
+        if stype in ("RADAR", "UWB", "UWB_RANGE"):
             meas_r = float(event.z[0])
             ms.latest_radar_range = meas_r
-            raw_str = f"R = {meas_r:7.2f} m"
+            prefix = "UWB" if stype.startswith("UWB") else "R"
+            raw_str = f"{prefix} = {meas_r:7.2f} m"
             if true_r_cap is not None:
                 ms.latest_radar_gt = true_r_cap
                 err_r = meas_r - true_r_cap
-                true_str = f"R_gt = {true_r_cap:7.2f} m"
+                true_str = f"{prefix}_gt = {true_r_cap:7.2f} m"
                 delta_str = f"dR = {err_r:+5.2f} m"
             else:
-                true_str = "R_gt = N/A (CANLI)"
+                true_str = f"{prefix}_gt = N/A (CANLI)"
+                delta_str = "CANLI PAKET"
+        elif stype in ("BARO", "ALTITUDE"):
+            meas_h = float(event.z[0])
+            raw_str = f"ALT = {meas_h:6.2f} m"
+            if gt_at_cap is not None:
+                true_h = float(-gt_at_cap.position[2])
+                true_str = f"ALT_gt = {true_h:6.2f} m"
+                delta_str = f"dH = {meas_h - true_h:+5.2f} m"
+            else:
+                true_str = "ALT_gt = N/A"
                 delta_str = "CANLI PAKET"
         else:
             meas_psi = float(event.z[0])
@@ -254,7 +275,7 @@ class OnlineMultiModeFusionEngine:
                 delta_str = "CANLI PAKET"
 
         raw_pos: Optional[np.ndarray] = None
-        if ms.latest_radar_range is not None and ms.latest_cam_angles is not None:
+        if stype in ("RADAR", "CAMERA", "RADAR_AZEL") and ms.latest_radar_range is not None and ms.latest_cam_angles is not None:
             raw_pos = reconstruct_pseudo_cartesian(
                 range_val=ms.latest_radar_range,
                 azimuth_val=ms.latest_cam_angles[0],
@@ -275,7 +296,7 @@ class OnlineMultiModeFusionEngine:
         ekf_pos = est_state[[0, 2, 4]]
         ekf_vel = est_state[[1, 3, 5]]
         cov_2d = ekf.P[[0, 2], :][:, [0, 2]].copy()
-        range_to_target = float(np.linalg.norm(ekf_pos - uav_pos))
+        range_to_target = float(np.linalg.norm(ekf_pos - station_pos))
         altitude = float(-ekf_pos[2])
 
         has_gt = gt_at_eval is not None
@@ -352,7 +373,7 @@ class OnlineMultiModeFusionEngine:
             sim_mode=mode,
             target_gt_pos=target_gt_pos,
             target_gt_vel=target_gt_vel,
-            uav_pos=uav_pos.copy(),
+            uav_pos=station_pos.copy(),
             ekf_pos=ekf_pos,
             ekf_vel=ekf_vel,
             cov_2d=cov_2d,
@@ -386,7 +407,7 @@ class OnlineMultiModeFusionEngine:
         ms.frames.append(frame)
         ms.gt_track.append(target_gt_pos)
         ms.ekf_track.append(ekf_pos)
-        ms.uav_track.append(uav_pos.copy())
+        ms.uav_track.append(station_pos.copy())
         if raw_pos is not None:
             ms.raw_points.append((t_eval, raw_pos))
         return frame
@@ -396,6 +417,7 @@ class OnlineMultiModeFusionEngine:
         event: SensorMeasurement,
         uav_pos: np.ndarray,
         gt_at_cap: Optional[TargetState] = None,
+        display_station_pos: Optional[np.ndarray] = None,
     ) -> SimulationFrame:
         """Processes a zero-latency ideal measurement exclusively for MODE_A."""
         return self._step_single_mode(
@@ -405,6 +427,7 @@ class OnlineMultiModeFusionEngine:
             gt_at_cap=gt_at_cap,
             gt_at_eval=gt_at_cap,
             cam_clock_bias_s=0.0,
+            display_station_pos=display_station_pos,
         )
 
     def process_delayed_packet(
@@ -415,6 +438,7 @@ class OnlineMultiModeFusionEngine:
         gt_eval_fn: Optional[Callable[[float], Optional[TargetState]]] = None,
         cam_clock_bias_s: float = 0.0,
         also_feed_mode_a: bool = False,
+        display_station_pos: Optional[np.ndarray] = None,
     ) -> Dict[str, SimulationFrame]:
         """
         Processes a single incoming delayed/asynchronous measurement in real time
@@ -436,6 +460,7 @@ class OnlineMultiModeFusionEngine:
                 gt_at_cap=gt_at_cap,
                 gt_at_eval=gt_eval,
                 cam_clock_bias_s=cam_clock_bias_s,
+                display_station_pos=display_station_pos,
             )
         return out
 
@@ -644,6 +669,125 @@ class RealTimeDatasetStreamer:
         return processed
 
 
+class RealSensorPacketStreamer:
+    """
+    True Incremental (Online) Hardware Sensor Packet Streamer for MMAUD & Q-Drone.
+    Feeds exact unmodified hardware observations (UWB, BARO, mmWave RADAR, RADAR_AZEL)
+    strictly in arrival order (t_receive <= target_sim_time) without any synthetic noise.
+    """
+
+    def __init__(
+        self,
+        dataset: Any,
+        engine: OnlineMultiModeFusionEngine,
+        duration_s: Optional[float] = None,
+        primary_latency_s: float = 0.008,
+        primary_jitter_s: float = 0.002,
+        secondary_latency_s: float = 0.060,
+        secondary_jitter_s: float = 0.006,
+        seed: int = 42,
+    ) -> None:
+        self.dataset = dataset
+        self.engine = engine
+        self.duration_s: float = float(duration_s) if duration_s is not None else float(dataset.duration_s)
+        self.primary_latency_s = float(primary_latency_s)
+        self.primary_jitter_s = float(primary_jitter_s)
+        self.secondary_latency_s = float(secondary_latency_s)
+        self.secondary_jitter_s = float(secondary_jitter_s)
+        self.rng = np.random.default_rng(seed)
+
+        self.current_sim_time: float = 0.0
+        self._pkt_idx: int = 0
+        self._delayed_heap: List[Tuple[float, int, SensorMeasurement, TargetState]] = []
+        self._ideal_heap: List[Tuple[float, int, SensorMeasurement, TargetState]] = []
+        self._heap_seq: int = 0
+
+    @property
+    def is_finished(self) -> bool:
+        all_enqueued = (
+            self._pkt_idx >= len(self.dataset.packets)
+            or self.dataset.packets[self._pkt_idx].t_capture > self.duration_s + 1e-9
+        )
+        return (
+            self.current_sim_time >= self.duration_s - 1e-9
+            and all_enqueued
+            and len(self._delayed_heap) == 0
+            and len(self._ideal_heap) == 0
+        )
+
+    def _is_secondary_channel(self, pkt: Any) -> bool:
+        if getattr(self.dataset, "is_radar_dataset", False):
+            return pkt.sensor_type in ("RADAR_AZEL", "CAMERA")
+        return pkt.sensor_type in ("BARO", "ALTITUDE") or pkt.sensor_id in getattr(self.dataset, "delayed_uwb_ids", ())
+
+    def _enqueue_until(self, target_time: float) -> None:
+        limit = min(float(target_time), self.duration_s)
+        packets = self.dataset.packets
+        while self._pkt_idx < len(packets) and packets[self._pkt_idx].t_capture <= limit + 1e-9:
+            pkt = packets[self._pkt_idx]
+            self._pkt_idx += 1
+
+            meas_ideal = SensorMeasurement(
+                t_capture=pkt.t_capture,
+                sensor_type=pkt.sensor_type,
+                z=pkt.z.copy(),
+                R_cov=pkt.R_cov.copy(),
+                t_receive=pkt.t_capture,
+                uav_pos=pkt.anchor_pos.copy(),
+            )
+            self._heap_seq += 1
+            heapq.heappush(self._ideal_heap, (pkt.t_capture, self._heap_seq, meas_ideal, pkt.gt_state))
+
+            if self._is_secondary_channel(pkt):
+                jitter = float(self.rng.normal(0.0, self.secondary_jitter_s)) if self.secondary_jitter_s > 0.0 else 0.0
+                delay = max(0.0, self.secondary_latency_s + jitter)
+            else:
+                jitter = float(self.rng.normal(0.0, self.primary_jitter_s)) if self.primary_jitter_s > 0.0 else 0.0
+                delay = max(0.0, self.primary_latency_s + jitter)
+
+            t_rx = pkt.t_capture + delay
+            meas_delayed = SensorMeasurement(
+                t_capture=pkt.t_capture,
+                sensor_type=pkt.sensor_type,
+                z=pkt.z.copy(),
+                R_cov=pkt.R_cov.copy(),
+                t_receive=t_rx,
+                uav_pos=pkt.anchor_pos.copy(),
+            )
+            self._heap_seq += 1
+            heapq.heappush(self._delayed_heap, (t_rx, self._heap_seq, meas_delayed, pkt.gt_state))
+
+    def step_to(self, target_sim_time: float, drain_all_remaining: bool = False) -> int:
+        target_t = float(target_sim_time)
+        self.current_sim_time = max(self.current_sim_time, min(target_t, self.duration_s))
+        self._enqueue_until(self.current_sim_time)
+
+        cutoff = float("inf") if drain_all_remaining else self.current_sim_time + 1e-9
+        station_pos = self.dataset.default_uav_pos
+
+        while self._ideal_heap and self._ideal_heap[0][0] <= cutoff:
+            _, _, meas, gt_st = heapq.heappop(self._ideal_heap)
+            self.engine.process_ideal_packet(
+                meas, uav_pos=meas.uav_pos, gt_at_cap=gt_st, display_station_pos=station_pos
+            )
+
+        processed = 0
+        while self._delayed_heap and self._delayed_heap[0][0] <= cutoff:
+            _, _, meas, gt_st = heapq.heappop(self._delayed_heap)
+            self.engine.process_delayed_packet(
+                event=meas,
+                uav_pos=meas.uav_pos,
+                gt_at_cap=gt_st,
+                gt_eval_fn=self.dataset.get_state,
+                cam_clock_bias_s=0.0,
+                also_feed_mode_a=False,
+                display_station_pos=station_pos,
+            )
+            processed += 1
+
+        return processed
+
+
 class LiveUDPReceiver:
     """
     Universal Non-Blocking UDP JSON Packet Receiver (default port 5005).
@@ -815,10 +959,17 @@ class OpenSkyLiveStreamer:
         self.status_message: str = "OpenSky ADS-B bağlanıyor..."
         self.active_callsign: str = "--"
         self.error_message: Optional[str] = None
+        self.available_aircraft: List[Dict[str, Any]] = []
+        self.active_aircraft_info: Dict[str, Any] = {}
+        self.last_update_str: str = "--:--:--"
+        self.aircraft_list_version: int = 0
+
         self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
         self._lock = threading.Lock()
-        self._latest_state: Optional[TargetState] = None
-        self._last_poll_wall: float = 0.0
+        self._track_state: Optional[TargetState] = None
+        self._target_api_state: Optional[TargetState] = None
+        self._corr_vel: np.ndarray = np.zeros(3, dtype=np.float64)
         self._ref_lat: Optional[float] = None
         self._ref_lon: Optional[float] = None
         self._ref_alt: Optional[float] = None
@@ -837,73 +988,152 @@ class OpenSkyLiveStreamer:
         self._thread = threading.Thread(target=self._poll_loop, name="OpenSkyPollThread", daemon=True)
         self._thread.start()
 
+    def refresh_now(self) -> None:
+        """Wakes background OpenSky polling thread for an immediate API refresh."""
+        self._wake_event.set()
+
+    def select_aircraft(self, icao24: str) -> None:
+        """Switches tracked real aircraft by ICAO24 transponder address."""
+        with self._lock:
+            if icao24 == self._selected_icao:
+                return
+            self._selected_icao = str(icao24).strip()
+            self._track_state = None
+            self._target_api_state = None
+            self._corr_vel = np.zeros(3, dtype=np.float64)
+            self._ref_lat = None
+            self._ref_lon = None
+            self._ref_alt = None
+            self._heap.clear()
+            self._sim_t = 0.0
+            self._next_radar_t = 0.0
+            self._next_cam_t = 0.0125
+            for ac in self.available_aircraft:
+                if ac["icao24"] == self._selected_icao:
+                    self.active_aircraft_info = dict(ac)
+                    self.active_callsign = ac["callsign"]
+                    break
+            self.status_message = f"CANLI ADS-B: {self.active_callsign} kilitleniyor..."
+        self._wake_event.set()
+
+    def _apply_polled_aircraft(self, aircraft: List[Dict[str, Any]]) -> None:
+        """Applies an OpenSky aircraft state snapshot cleanly under thread lock."""
+        from datetime import datetime
+        with self._lock:
+            self.available_aircraft = list(aircraft)
+            self.aircraft_list_version += 1
+            chosen = None
+            if self._selected_icao:
+                for ac in aircraft:
+                    if ac["icao24"] == self._selected_icao:
+                        chosen = ac
+                        break
+            if chosen is None:
+                chosen = aircraft[0]
+                self._selected_icao = chosen["icao24"]
+
+            if self._ref_lat is None:
+                # Place reference sensor station ~1200 m southwest of initial aircraft position
+                self._ref_lat = chosen["lat"] - 0.011
+                self._ref_lon = chosen["lon"] - 0.011
+                self._ref_alt = max(0.0, chosen["alt_m"] - 1200.0)
+
+            ned_pos = wgs84_to_local_ned(
+                chosen["lat"], chosen["lon"], chosen["alt_m"],
+                self._ref_lat, self._ref_lon, self._ref_alt,
+            )
+            st = TargetState(
+                x=float(ned_pos[0]), vx=float(chosen["vx_ned"]),
+                y=float(ned_pos[1]), vy=float(chosen["vy_ned"]),
+                z=float(ned_pos[2]), vz=float(chosen["vz_ned"]),
+            )
+            if self._track_state is None:
+                x0 = st.to_vector() + np.array([25.0, -3.0, -25.0, 3.0, 15.0, 1.0])
+                P0 = np.diag([100.0**2, 20.0**2, 100.0**2, 20.0**2, 80.0**2, 15.0**2])
+                self.engine.reset(x0, P0, process_noise_spectral_density=8.0, sim_duration=120.0)
+                self._track_state = st
+                self._corr_vel = np.zeros(3, dtype=np.float64)
+            self._target_api_state = st
+            self.active_aircraft_info = dict(chosen)
+            self.active_callsign = chosen["callsign"]
+            self.last_update_str = datetime.now().strftime("%H:%M:%S")
+            self.error_message = None
+            self.status_message = (
+                f"CANLI ADS-B [{len(aircraft)} UÇAK]: {chosen['callsign']} | "
+                f"{chosen['lat']:.3f}°N {chosen['lon']:.3f}°E | {chosen['alt_m']:.0f}m | {chosen['speed_ms']:.0f} m/s"
+            )
+
     def _poll_loop(self) -> None:
         while not self._stop_event.is_set():
             try:
                 aircraft = fetch_opensky_aircraft()
+                aircraft.sort(key=lambda a: (0 if a["country"] == "Turkey" else 1, a["callsign"]))
                 if not aircraft:
                     self.error_message = "OpenSky hava sahasında aktif uçak bulunamadı."
+                    self.status_message = self.error_message
                 else:
-                    chosen = None
-                    if self._selected_icao:
-                        for ac in aircraft:
-                            if ac["icao24"] == self._selected_icao:
-                                chosen = ac
-                                break
-                    if chosen is None:
-                        chosen = aircraft[0]
-                        self._selected_icao = chosen["icao24"]
-
-                    if self._ref_lat is None:
-                        # Place reference sensor station ~1200 m southwest of initial aircraft position
-                        self._ref_lat = chosen["lat"] - 0.011
-                        self._ref_lon = chosen["lon"] - 0.011
-                        self._ref_alt = max(0.0, chosen["alt_m"] - 1200.0)
-
-                    ned_pos = wgs84_to_local_ned(
-                        chosen["lat"], chosen["lon"], chosen["alt_m"],
-                        self._ref_lat, self._ref_lon, self._ref_alt,
-                    )
-                    st = TargetState(
-                        x=float(ned_pos[0]), vx=float(chosen["vx_ned"]),
-                        y=float(ned_pos[1]), vy=float(chosen["vy_ned"]),
-                        z=float(ned_pos[2]), vz=float(chosen["vz_ned"]),
-                    )
-                    with self._lock:
-                        if self._latest_state is None:
-                            x0 = st.to_vector() + np.array([25.0, -3.0, -25.0, 3.0, 15.0, 1.0])
-                            P0 = np.diag([100.0**2, 20.0**2, 100.0**2, 20.0**2, 80.0**2, 15.0**2])
-                            self.engine.reset(x0, P0, process_noise_spectral_density=3.0, sim_duration=120.0)
-                        self._latest_state = st
-                        self._last_poll_wall = time.monotonic()
-                        self.active_callsign = chosen["callsign"]
-                        self.error_message = None
-                        self.status_message = f"CANLI ADS-B: {chosen['callsign']} ({chosen['speed_ms']:.0f} m/s)"
+                    self._apply_polled_aircraft(aircraft)
             except Exception as exc:
                 self.error_message = f"OpenSky API erişilemedi: {exc}"
                 self.status_message = self.error_message
 
-            self._stop_event.wait(5.0)
+            self._wake_event.wait(5.0)
+            self._wake_event.clear()
 
     def step(self, dt: float) -> int:
-        """Advances live interpolated state and feeds arrived Radar/Camera packets into engine."""
+        """
+        Advances dt-synchronized smooth kinematic target state and feeds arrived
+        Radar/Camera packets into engine without discontinuous API poll teleports.
+        """
+        dt_step = max(0.0, float(dt))
         with self._lock:
-            base_st = self._latest_state
-            last_wall = self._last_poll_wall
+            track = self._track_state
+            api_target = self._target_api_state
+            if track is None:
+                return 0
 
-        if base_st is None:
-            return 0
+            self._sim_t += dt_step
 
-        self._sim_t += float(dt)
-        age = max(0.0, min(10.0, time.monotonic() - last_wall))
-        curr_st = TargetState(
-            x=base_st.x + base_st.vx * age,
-            vx=base_st.vx,
-            y=base_st.y + base_st.vy * age,
-            vy=base_st.vy,
-            z=base_st.z + base_st.vz * age,
-            vz=base_st.vz,
-        )
+            # Propagate continuous track & co-moving API reference strictly by dt_step
+            pos = track.position.copy()
+            vel_base = track.velocity.copy()
+            vel_eff = vel_base.copy()
+
+            if api_target is not None and dt_step > 0.0:
+                api_pos = api_target.position + api_target.velocity * dt_step
+                api_vel = api_target.velocity
+                api_target = TargetState(
+                    x=float(api_pos[0]), vx=float(api_vel[0]),
+                    y=float(api_pos[1]), vy=float(api_vel[1]),
+                    z=float(api_pos[2]), vz=float(api_vel[2]),
+                )
+                self._target_api_state = api_target
+
+                # Smoothly absorb discontinuous ADS-B poll deltas without velocity spikes
+                err_pos = api_pos - pos
+                target_corr = err_pos / 4.0
+                corr_norm = float(np.linalg.norm(target_corr))
+                if corr_norm > 25.0:
+                    target_corr = target_corr * (25.0 / corr_norm)
+                alpha_c = min(1.0, dt_step / 1.5)
+                self._corr_vel = (1.0 - alpha_c) * self._corr_vel + alpha_c * target_corr
+
+                alpha_v = min(1.0, dt_step / 2.0)
+                vel_base = (1.0 - alpha_v) * vel_base + alpha_v * api_vel
+                vel_eff = vel_base + self._corr_vel
+
+            pos = pos + vel_eff * dt_step
+
+            self._track_state = TargetState(
+                x=float(pos[0]), vx=float(vel_base[0]),
+                y=float(pos[1]), vy=float(vel_base[1]),
+                z=float(pos[2]), vz=float(vel_base[2]),
+            )
+            curr_st = TargetState(
+                x=float(pos[0]), vx=float(vel_eff[0]),
+                y=float(pos[1]), vy=float(vel_eff[1]),
+                z=float(pos[2]), vz=float(vel_eff[2]),
+            )
 
         while self._next_radar_t <= self._sim_t + 1e-9:
             meas = self._radar.measure(self._next_radar_t, curr_st.position, uav_pos=self._uav_pos)
@@ -933,5 +1163,6 @@ class OpenSkyLiveStreamer:
 
     def stop(self) -> None:
         self._stop_event.set()
+        self._wake_event.set()
         if self._thread.is_alive():
             self._thread.join(timeout=0.5)

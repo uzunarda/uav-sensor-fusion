@@ -86,58 +86,123 @@ class TacticalRadarDisplay(QWidget):
         layout.addWidget(self.plot_widget, stretch=1)
 
         # Create static radar elements (rings, azimuth spokes, crosshairs)
+        self._grid_items: List[object] = []
+        self._grid_center_e: float = 0.0
+        self._grid_center_n: float = 0.0
+        self._last_ekf_heading: float = 0.0
+        self._last_uav_heading: float = 0.0
+        self._last_uav_pos: Optional[np.ndarray] = None
         self._init_radar_grid()
 
         # Dynamic plot items
         self._init_dynamic_layers()
 
-    def _init_radar_grid(self) -> None:
-        """Draws concentric range rings (500m, 1000m, 1500m, 2000m) and azimuth spokes centered at UAV."""
+    @staticmethod
+    def _aircraft_polygon(center_e: float, center_n: float, heading_rad: float, scale: float) -> tuple:
+        """Returns closed (east_pts, north_pts) polygon of a swept-wing UAV/aircraft oriented to heading."""
+        body_pts = np.array([
+            [0.0, 1.35],
+            [0.20, 0.55],
+            [1.15, -0.15],
+            [1.15, -0.35],
+            [0.20, -0.25],
+            [0.55, -0.85],
+            [0.55, -1.05],
+            [0.0, -0.80],
+            [-0.55, -1.05],
+            [-0.55, -0.85],
+            [-0.20, -0.25],
+            [-1.15, -0.35],
+            [-1.15, -0.15],
+            [-0.20, 0.55],
+            [0.0, 1.35],
+        ], dtype=np.float64) * float(scale)
+        s = float(np.sin(heading_rad))
+        c = float(np.cos(heading_rad))
+        e_pts = center_e + body_pts[:, 0] * c + body_pts[:, 1] * s
+        n_pts = center_n - body_pts[:, 0] * s + body_pts[:, 1] * c
+        return e_pts, n_pts
+
+    def _rebuild_radar_grid(self, center_e: float, center_n: float, view_half_span: float) -> None:
+        """Builds scale-adaptive concentric range rings, spokes, and crosshairs centered at Ownship."""
+        for item in self._grid_items:
+            try:
+                self.plot_widget.removeItem(item)
+            except Exception:
+                pass
+        self._grid_items.clear()
+        self._grid_center_e = float(center_e)
+        self._grid_center_n = float(center_n)
+
         ring_pen = pg.mkPen(color=QColor(16, 185, 129, 75), width=1, style=Qt.PenStyle.DashLine)
         spoke_pen = pg.mkPen(color=QColor(16, 185, 129, 38), width=1, style=Qt.PenStyle.DotLine)
+        axis_pen = pg.mkPen(color=QColor(16, 185, 129, 95), width=1)
+
+        if view_half_span <= 55.0:
+            rings = [5.0, 10.0, 15.0, 20.0, 30.0]
+            max_r = 35.0
+        elif view_half_span <= 350.0:
+            rings = [25.0, 50.0, 100.0, 150.0, 200.0]
+            max_r = 220.0
+        else:
+            rings = [500.0, 1000.0, 1500.0, 2000.0]
+            max_r = 2000.0
 
         phi = np.linspace(0, 2 * np.pi, 160)
-        for r in [500.0, 1000.0, 1500.0, 2000.0]:
-            x_ring = r * np.sin(phi)  # East
-            y_ring = r * np.cos(phi)  # North
+        for r in rings:
+            x_ring = center_e + r * np.sin(phi)
+            y_ring = center_n + r * np.cos(phi)
             ring_item = pg.PlotCurveItem(x_ring, y_ring, pen=ring_pen)
             self.plot_widget.addItem(ring_item)
+            self._grid_items.append(ring_item)
 
-            # Technical Range Ring Label
-            label = pg.TextItem(f"RNG {int(r)}m", color=QColor(52, 211, 153, 145), anchor=(0.5, 1.15))
+            label = pg.TextItem(f"RNG {int(r)}m", color=QColor(52, 211, 153, 155), anchor=(0.5, 1.15))
             label.setFont(QFont("Consolas", 8))
-            label.setPos(0.0, r)
+            label.setPos(center_e, center_n + r)
             self.plot_widget.addItem(label)
+            self._grid_items.append(label)
 
-        # Azimuth Bearing Spokes every 45 degrees
-        max_r = 2000.0
         for deg in [45, 135, 225, 315]:
             rad = np.radians(deg)
-            x_end = max_r * np.sin(rad)
-            y_end = max_r * np.cos(rad)
-            self.plot_widget.addItem(pg.PlotCurveItem([0.0, x_end], [0.0, y_end], pen=spoke_pen))
+            spoke = pg.PlotCurveItem(
+                [center_e, center_e + max_r * np.sin(rad)],
+                [center_n, center_n + max_r * np.cos(rad)],
+                pen=spoke_pen,
+            )
+            self.plot_widget.addItem(spoke)
+            self._grid_items.append(spoke)
 
-        # Primary Cardinal Crosshairs through origin (UAV)
-        axis_pen = pg.mkPen(color=QColor(16, 185, 129, 95), width=1)
-        self.plot_widget.addItem(pg.PlotCurveItem([-2000, 2000], [0, 0], pen=axis_pen))
-        self.plot_widget.addItem(pg.PlotCurveItem([0, 0], [-2000, 2000], pen=axis_pen))
+        ax_h = pg.PlotCurveItem([center_e - max_r, center_e + max_r], [center_n, center_n], pen=axis_pen)
+        ax_v = pg.PlotCurveItem([center_e, center_e], [center_n - max_r, center_n + max_r], pen=axis_pen)
+        self.plot_widget.addItem(ax_h)
+        self.plot_widget.addItem(ax_v)
+        self._grid_items.extend([ax_h, ax_v])
 
-        # Ownship UAV Flight Path Curve & Marker
+    def _init_radar_grid(self) -> None:
+        """Initializes adaptive range grid and Ownship UAV layers."""
+        self._rebuild_radar_grid(0.0, 0.0, 2000.0)
+
+        # Ownship UAV Flight Path Curve & Silhouette
         self.uav_track_item = pg.PlotCurveItem(
             pen=pg.mkPen(color="#00B4D8", width=1.8, style=Qt.PenStyle.DotLine),
         )
         self.plot_widget.addItem(self.uav_track_item)
 
+        self.ownship_aircraft_poly = pg.PlotCurveItem(
+            pen=pg.mkPen("#38BDF8", width=2.2),
+        )
+        self.plot_widget.addItem(self.ownship_aircraft_poly)
+
         self.ownship_marker = pg.ScatterPlotItem(
             [0.0], [0.0],
             symbol="t1",
-            size=14,
-            pen=pg.mkPen("#00B4D8", width=1.8),
-            brush=pg.mkBrush(0, 180, 216, 180),
+            size=9,
+            pen=pg.mkPen("#00B4D8", width=1.5),
+            brush=pg.mkBrush(0, 180, 216, 140),
         )
         self.plot_widget.addItem(self.ownship_marker)
 
-        self.uav_label = pg.TextItem("OWNSHIP [İHA-01]", color=QColor(56, 189, 248, 220), anchor=(0.5, -0.5))
+        self.uav_label = pg.TextItem("OWNSHIP [İHA-01]", color=QColor(56, 189, 248, 220), anchor=(0.5, -0.75))
         self.uav_label.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
         self.uav_label.setPos(0.0, 0.0)
         self.plot_widget.addItem(self.uav_label)
@@ -184,22 +249,41 @@ class TacticalRadarDisplay(QWidget):
         )
         self.plot_widget.addItem(self.cov_ellipse_item)
 
-        # 6. Current Target Head Markers
+        # 6. Current Target Head Markers & Heading-Oriented Aircraft Silhouettes
+        self.target_gt_aircraft_poly = pg.PlotCurveItem(
+            pen=pg.mkPen(QColor(56, 189, 248, 175), width=1.3, style=Qt.PenStyle.DashLine),
+        )
+        self.plot_widget.addItem(self.target_gt_aircraft_poly)
+
+        self.target_ekf_aircraft_poly = pg.PlotCurveItem(
+            pen=pg.mkPen("#10B981", width=2.4),
+        )
+        self.plot_widget.addItem(self.target_ekf_aircraft_poly)
+
+        self.target_vel_vec = pg.PlotCurveItem(
+            pen=pg.mkPen("#34D399", width=1.6),
+        )
+        self.plot_widget.addItem(self.target_vel_vec)
+
         self.target_gt_head = pg.ScatterPlotItem(
-            size=9,
+            size=7,
             symbol="o",
-            pen=pg.mkPen("#38BDF8", width=1.5),
-            brush=pg.mkBrush(56, 189, 248, 110),
+            pen=pg.mkPen("#38BDF8", width=1.4),
+            brush=pg.mkBrush(56, 189, 248, 95),
         )
         self.plot_widget.addItem(self.target_gt_head)
 
         self.target_ekf_head = pg.ScatterPlotItem(
-            size=12,
+            size=8,
             symbol="+",
-            pen=pg.mkPen("#10B981", width=2.0),
+            pen=pg.mkPen("#10B981", width=1.8),
             brush=pg.mkBrush(16, 185, 129),
         )
         self.plot_widget.addItem(self.target_ekf_head)
+
+        self.target_label = pg.TextItem("HEDEF [EKF]", color=QColor(52, 211, 153, 235), anchor=(0.5, 1.4))
+        self.target_label.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
+        self.plot_widget.addItem(self.target_label)
 
     def update_frame(
         self,
@@ -212,33 +296,101 @@ class TacticalRadarDisplay(QWidget):
         Updates radar layers with the current simulation frame.
         Note: In NED coordinates, x is North (plot Y), y is East (plot X).
         """
-        # 0. Update Moving Ownship UAV Position & Trail
+        # Keep dynamic view bounds synchronized if target moves far (e.g., OpenSky live ADS-B)
+        vr = self.plot_widget.viewRange()
+        x_lo, x_hi = float(vr[0][0]), float(vr[0][1])
+        y_lo, y_hi = float(vr[1][0]), float(vr[1][1])
+        span_x = max(12.0, x_hi - x_lo)
+        span_y = max(12.0, y_hi - y_lo)
+
+        tgt_e = float(frame.ekf_pos[1])
+        tgt_n = float(frame.ekf_pos[0])
+        if (
+            tgt_e < x_lo + 0.06 * span_x
+            or tgt_e > x_hi - 0.06 * span_x
+            or tgt_n < y_lo + 0.06 * span_y
+            or tgt_n > y_hi - 0.06 * span_y
+        ):
+            e_all = [float(frame.uav_pos[1]), tgt_e, float(frame.target_gt_pos[1])]
+            n_all = [float(frame.uav_pos[0]), tgt_n, float(frame.target_gt_pos[0])]
+            box_span = max(max(e_all) - min(e_all), max(n_all) - min(n_all), 16.0)
+            pad = max(18.0, 0.45 * box_span)
+            self.plot_widget.setXRange(min(e_all) - pad, max(e_all) + pad, padding=0.0)
+            self.plot_widget.setYRange(min(n_all) - pad, max(n_all) + pad, padding=0.0)
+            span_x = max(e_all) - min(e_all) + 2.0 * pad
+
+        icon_scale = max(0.42, min(68.0, span_x * 0.026))
+
+        # 0. Update Moving Ownship UAV Position, Trail & Heading-Oriented Silhouette
         uav_e = float(frame.uav_pos[1])
         uav_n = float(frame.uav_pos[0])
-        if frame.timestamp <= 0.05 or frame.timestamp < self._last_ts:
+        if frame.timestamp <= 0.05 or frame.timestamp < self._last_ts - 0.6:
             self._uav_east_hist = [uav_e]
             self._uav_north_hist = [uav_n]
+            self._last_uav_pos = frame.uav_pos.copy()
         else:
             self._uav_east_hist.append(uav_e)
             self._uav_north_hist.append(uav_n)
+        if self._last_uav_pos is not None:
+            du_n = uav_n - float(self._last_uav_pos[0])
+            du_e = uav_e - float(self._last_uav_pos[1])
+            if np.hypot(du_e, du_n) > 0.05:
+                self._last_uav_heading = float(np.arctan2(du_e, du_n))
+            else:
+                self._last_uav_heading = float(np.arctan2(tgt_e - uav_e, tgt_n - uav_n))
+        else:
+            self._last_uav_heading = float(np.arctan2(tgt_e - uav_e, tgt_n - uav_n))
+        self._last_uav_pos = frame.uav_pos.copy()
         self._last_ts = frame.timestamp
+
         self.uav_track_item.setData(self._uav_east_hist, self._uav_north_hist)
         self.ownship_marker.setData([uav_e], [uav_n])
+        uav_poly_e, uav_poly_n = self._aircraft_polygon(uav_e, uav_n, self._last_uav_heading, icon_scale * 0.92)
+        self.ownship_aircraft_poly.setData(uav_poly_e, uav_poly_n)
         self.uav_label.setPos(uav_e, uav_n)
 
-        # 1. Update Ground Truth Track
+        # Compute EKF Target Heading
+        ve = float(frame.ekf_vel[1])
+        vn = float(frame.ekf_vel[0])
+        speed_2d = float(np.hypot(ve, vn))
+        if speed_2d > 0.20:
+            self._last_ekf_heading = float(np.arctan2(ve, vn))
+        elif len(ekf_history) >= 2:
+            de = float(ekf_history[-1, 1] - ekf_history[max(0, len(ekf_history) - 4), 1])
+            dn = float(ekf_history[-1, 0] - ekf_history[max(0, len(ekf_history) - 4), 0])
+            if np.hypot(de, dn) > 0.05:
+                self._last_ekf_heading = float(np.arctan2(de, dn))
+
+        # 1. Update Ground Truth Track & Silhouette
         if len(gt_history) > 0:
             east_gt = gt_history[:, 1]
             north_gt = gt_history[:, 0]
             self.gt_track_item.setData(east_gt, north_gt)
             self.target_gt_head.setData([east_gt[-1]], [north_gt[-1]])
+            if frame.has_ground_truth:
+                gt_h = self._last_ekf_heading
+                if float(np.hypot(frame.target_gt_vel[1], frame.target_gt_vel[0])) > 0.20:
+                    gt_h = float(np.arctan2(frame.target_gt_vel[1], frame.target_gt_vel[0]))
+                gt_pe, gt_pn = self._aircraft_polygon(float(east_gt[-1]), float(north_gt[-1]), gt_h, icon_scale * 0.95)
+                self.target_gt_aircraft_poly.setData(gt_pe, gt_pn)
+            else:
+                self.target_gt_aircraft_poly.setData([], [])
 
-        # 2. Update EKF Fusion Track
+        # 2. Update EKF Fusion Track & Heading Aircraft Silhouette
         if len(ekf_history) > 0:
             east_ekf = ekf_history[:, 1]
             north_ekf = ekf_history[:, 0]
             self.ekf_track_item.setData(east_ekf, north_ekf)
             self.target_ekf_head.setData([east_ekf[-1]], [north_ekf[-1]])
+
+            ekf_pe, ekf_pn = self._aircraft_polygon(float(east_ekf[-1]), float(north_ekf[-1]), self._last_ekf_heading, icon_scale)
+            self.target_ekf_aircraft_poly.setData(ekf_pe, ekf_pn)
+            nose_len = icon_scale * (2.6 if speed_2d > 0.20 else 1.8)
+            self.target_vel_vec.setData(
+                [float(east_ekf[-1]), float(east_ekf[-1]) + nose_len * np.sin(self._last_ekf_heading)],
+                [float(north_ekf[-1]), float(north_ekf[-1]) + nose_len * np.cos(self._last_ekf_heading)],
+            )
+            self.target_label.setPos(float(east_ekf[-1]), float(north_ekf[-1]))
 
             # 3. Update Camera FOV Cone towards target
             self._update_fov_cone(
@@ -265,22 +417,29 @@ class TacticalRadarDisplay(QWidget):
         )
 
     def reset_trails_and_focus(self, source_type: str, anchor_tgt_ned: Optional[np.ndarray] = None, anchor_uav_ned: Optional[np.ndarray] = None) -> None:
-        """Clears radar track buffers and adjusts PPI scope range for the active data source."""
+        """Clears radar track buffers, rebuilds adaptive range rings, and adjusts PPI scope bounds."""
         self._uav_east_hist = []
         self._uav_north_hist = []
         self._last_ts = -1.0
+        self._last_uav_pos = None
         self.uav_track_item.setData([], [])
         self.gt_track_item.setData([], [])
         self.ekf_track_item.setData([], [])
         self.raw_scatter.setData([], [])
+        self.target_gt_aircraft_poly.setData([], [])
+        self.target_ekf_aircraft_poly.setData([], [])
+        self.target_vel_vec.setData([], [])
 
         if source_type == "SIM_6DOF":
+            self._rebuild_radar_grid(0.0, 0.0, 2000.0)
             self.plot_widget.setXRange(-1600, 450)
             self.plot_widget.setYRange(-250, 1850)
         elif anchor_tgt_ned is not None and anchor_uav_ned is not None:
             e_vals = [float(anchor_uav_ned[1]), float(anchor_tgt_ned[1])]
             n_vals = [float(anchor_uav_ned[0]), float(anchor_tgt_ned[0])]
-            pad = max(120.0, 0.35 * max(abs(e_vals[1] - e_vals[0]), abs(n_vals[1] - n_vals[0])))
+            span = max(abs(e_vals[1] - e_vals[0]), abs(n_vals[1] - n_vals[0]))
+            pad = max(18.0, 0.55 * span)
+            self._rebuild_radar_grid(float(anchor_uav_ned[1]), float(anchor_uav_ned[0]), max(pad, span))
             self.plot_widget.setXRange(min(e_vals) - pad, max(e_vals) + pad)
             self.plot_widget.setYRange(min(n_vals) - pad, max(n_vals) + pad)
 
